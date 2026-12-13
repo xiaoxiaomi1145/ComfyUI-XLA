@@ -37,6 +37,7 @@ class MultiGPUCFGSplitNode(io.ComfyNode):
                 io.Int.Input("max_gpus", default=2, min=1, step=1),
                 io.Combo.Input("parallel_mode", options=["auto", "cfg", "spatial"], default="auto", optional=True),
                 io.Int.Input("spatial_overlap", default=8, min=0, max=64, step=2, optional=True),
+                io.Float.Input("spatial_start_percent", default=0.2, min=0.0, max=1.0, step=0.05, optional=True),
             ],
             outputs=[
                 io.Model.Output(),
@@ -44,10 +45,18 @@ class MultiGPUCFGSplitNode(io.ComfyNode):
         )
 
     @classmethod
-    def execute(cls, model: ModelPatcher, max_gpus: int, parallel_mode: str = "auto", spatial_overlap: int = 8) -> io.NodeOutput:
+    def execute(
+        cls,
+        model: ModelPatcher,
+        max_gpus: int,
+        parallel_mode: str = "auto",
+        spatial_overlap: int = 8,
+        spatial_start_percent: float = 0.2,
+    ) -> io.NodeOutput:
         model = comfy.multigpu.create_multigpu_deepclones(model, max_gpus, reuse_loaded=True)
         model.model_options["parallel_mode"] = parallel_mode
         model.model_options["parallel_spatial_overlap"] = spatial_overlap
+        model.model_options["parallel_spatial_start_percent"] = spatial_start_percent
         return io.NodeOutput(model)
 
 

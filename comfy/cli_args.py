@@ -242,8 +242,9 @@ parser.add_argument("--xla-spmd-memory-fraction", type=float, default=None, help
 parser.add_argument("--xla-memory-limit", type=float, default=None, help="Override reported XLA device memory limit in GB.")
 
 parser.add_argument("--parallel-devices", type=int, nargs="?", const=0, default=None, metavar="MAX_DEVICES", help="Automatically parallelize single-image sampling across up to N GPUs or XLA devices (omit N or pass 0 to use all visible devices).")
-parser.add_argument("--parallel-mode", type=str, choices=["auto", "cfg", "spatial"], default="auto", help="Single-image multi-device parallel strategy: 'cfg' (split pos/neg CFG branches), 'spatial' (CFG + overlapped spatial strips across remaining devices), or 'auto'.")
+parser.add_argument("--parallel-mode", type=str, choices=["auto", "cfg", "spatial"], default="auto", help="Single-image multi-device parallel strategy: 'cfg' (split pos/neg CFG branches), 'spatial' (split single image into overlapped halves/strips across devices), or 'auto'.")
 parser.add_argument("--parallel-spatial-overlap", type=int, default=8, metavar="LATENT_PX", help="Overlap width in latent pixels used to blend spatial parallel strips seamlessly (default: 8).")
+parser.add_argument("--parallel-spatial-start-percent", type=float, default=0.2, metavar="RATIO", help="Fraction of initial denoising steps (0.0..1.0) to run full-frame for global composition coherence before switching to spatial splitting (default: 0.2; set 0.0 to split from step 0).")
 
 
 # The default built-in provider hosted under web/
@@ -322,6 +323,9 @@ if (args.xla_eager or args.xla_eager_compile or args.xla_compile_model) and not 
 
 if args.parallel_spatial_overlap < 0:
     parser.error("--parallel-spatial-overlap must be >= 0")
+
+if not (0.0 <= args.parallel_spatial_start_percent <= 1.0):
+    parser.error("--parallel-spatial-start-percent must be between 0.0 and 1.0")
 
 if args.high_ram:
     args.cache_classic = True

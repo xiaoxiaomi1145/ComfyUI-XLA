@@ -670,3 +670,32 @@ def test_single_image_spatial_parallel_tiles_and_multigpu_execution(monkeypatch)
     assert all(shape == (1, 4, 64, 40) for _, shape in executed_devices)
     # Feathered recombination matches exact full-image linear transform within floating precision
     assert torch.allclose(outputs[0], x_in * 2.0 + 1.0, atol=1e-5)
+
+    # Explicit spatial mode with 2 GPUs + CFG (pos + neg) splits Left half on dev0 and Right half on dev1
+    # while respecting global-layout warmup (`spatial_start_percent=0.2`).
+    cond_pos = {"model_conds": {}, "uuid": "pos"}
+    cond_neg = {"model_conds": {}, "uuid": "neg"}
+
+    # Step 0 / 10 (progress=0.0 < 0.2): runs full-frame CFG-parallel to lock global composition
+    executed_devices.clear()
+    model_options["parallel_spatial_start_percent"] = 0.2
+    model_options["_parallel_step_state"] = [0, 10]
+    outputs_warmup = comfy_samplers._calc_cond_batch_multigpu(
+        m0, [[cond_pos], [cond_neg]], x_in, timestep, model_options
+    )
+    assert {tag for tag, _ in executed_devices} == {"dev0", "dev1"}
+    assert all(shape == (1, 4, 64, 64) for _, shape in executed_devices)
+    assert torch.allclose(outputs_warmup[0], x_in * 2.0 + 1.0, atol=1e-5)
+    assert torch.allclose(outputs_warmup[1], x_in * 2.0 + 1.0, atol=1e-5)
+
+    # Step 2 / 10 (progress=0.2 >= 0.2): switches to Left/Right half-split with [pos, neg] batched per GPU!
+    executed_devices.clear()
+    model_options["_parallel_step_state"] = [2, 10]
+    outputs_split = comfy_samplers._calc_cond_batch_multigpu(
+        m0, [[cond_pos], [cond_neg]], x_in, timestep, model_options
+    )
+    assert {tag for tag, _ in executed_devices} == {"dev0", "dev1"}
+    assert all(shape == (2, 4, 64, 40) for _, shape in executed_devices)
+    assert torch.allclose(outputs_split[0], x_in * 2.0 + 1.0, atol=1e-5)
+    assert torch.allclose(outputs_split[1], x_in * 2.0 + 1.0, atol=1e-5)
+

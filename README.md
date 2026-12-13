@@ -90,6 +90,7 @@ python3 main.py --xla --xla-eager-compile
 | `--parallel-devices [N]` | — | Auto-parallelize single-image generation across up to `N` GPUs or XLA devices (`0` or omitted = all devices). |
 | `--parallel-mode MODE` | — | Multi-device single-image strategy: `auto` (default), `cfg`, or `spatial`. |
 | `--parallel-spatial-overlap PX` | — | Latent-space overlap border width for spatial strip blending (default: `8`). |
+| `--parallel-spatial-start-percent R` | — | Initial fraction of steps (`0.0..1.0`, default `0.2`) run full-frame for global composition coherence before spatial half/strip splitting (`0.0` splits from step 0). |
 | `--supports-fp8-compute` | — | Opt in to FP8 compute on FP8-capable hardware (e.g., TPU v5p/v6e or H100). |
 
 ## Requirements & Installation

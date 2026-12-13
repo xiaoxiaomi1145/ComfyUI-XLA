@@ -414,17 +414,33 @@ def _calc_cond_batch_multigpu(model: BaseModel, conds: list[list[dict]], x_in: t
 
     total_conds = sum(len(to_run) for to_run in hooked_to_run.values())
 
-    # Single-image spatial strip parallelism: when more devices are available than CFG/cond
-    # branches (e.g., CFG=1 or 4+ GPUs/TPUs on a single image), split the image latent into
-    # overlapped feathered strips so all devices compute the same image simultaneously.
+    # Single-image spatial strip parallelism:
+    # - In 'spatial' mode: split the single image into `len(devices)` overlapped halves/strips
+    #   (e.g. Left half on GPU 0, Right half on GPU 1) with tile-first ordering so each GPU
+    #   batches its own conds on its half (cutting quadratic attention cost & peak VRAM).
+    # - In 'auto' mode: split only when more devices exist than CFG branches (e.g. CFG=1 or 4+ GPUs).
     parallel_mode = model_options.get("parallel_mode", comfy.model_management.args.parallel_mode)
     spatial_overlap = model_options.get("parallel_spatial_overlap", comfy.model_management.args.parallel_spatial_overlap)
+    spatial_start_percent = model_options.get(
+        "parallel_spatial_start_percent", comfy.model_management.args.parallel_spatial_start_percent
+    )
+    step_state = model_options.get("_parallel_step_state")
+    step_progress = 1.0 if not step_state else (step_state[0] / max(1, step_state[1]))
+
     if (
-        len(devices) > total_conds > 0
+        len(devices) >= 2
+        and total_conds > 0
         and parallel_mode in ("auto", "spatial")
         and x_in.ndim == 4
+        and step_progress >= spatial_start_percent
     ):
-        tiles_per_cond = len(devices) // total_conds
+        if parallel_mode == "spatial":
+            tiles_per_cond = len(devices)
+        elif len(devices) > total_conds:
+            tiles_per_cond = len(devices) // total_conds
+        else:
+            tiles_per_cond = 1
+
         h_len, w_len = x_in.shape[2], x_in.shape[3]
         split_axis = 3 if w_len >= h_len else 2
         axis_len = w_len if split_axis == 3 else h_len
@@ -447,13 +463,15 @@ def _calc_cond_batch_multigpu(model: BaseModel, conds: list[list[dict]], x_in: t
                 expanded_hooked: dict[comfy.hooks.HookGroup, list[tuple[tuple, int]]] = {}
                 for hooks, to_run in hooked_to_run.items():
                     expanded_list = []
-                    for p, cond_idx in to_run:
-                        for (start, end), w_mask in zip(tiles, blend_weights):
+                    # Tile-first ordering keeps all conds (e.g. pos + neg) for tile k together
+                    # so device k processes tile k as a single batch.
+                    for (start, end), w_mask in zip(tiles, blend_weights):
+                        if split_axis == 2:
+                            tile_area = [end - start, w_len, start, 0]
+                        else:
+                            tile_area = [h_len, end - start, 0, start]
+                        for p, cond_idx in to_run:
                             tile_x = p.input_x.narrow(split_axis, start, end - start)
-                            if split_axis == 2:
-                                tile_area = [end - start, w_len, start, 0]
-                            else:
-                                tile_area = [h_len, end - start, 0, start]
                             if torch.is_tensor(p.mult):
                                 tile_mult = p.mult.narrow(split_axis, start, end - start) * w_mask
                             else:
@@ -1316,10 +1334,14 @@ class CFGGuider:
         multigpu_patchers = comfy.sampler_helpers.prepare_model_patcher_multigpu_clones(self.model_patcher, self.loaded_models, self.model_options)
 
         # Create persistent thread pool for all GPU devices (main + extras)
+        step_state = None
         if multigpu_patchers:
             extra_devices = [p.load_device for p in multigpu_patchers]
             all_devices = [device] + extra_devices
             self.model_options["multigpu_thread_pool"] = comfy.multigpu.MultiGPUThreadPool(all_devices)
+            total_steps = max(1, (sigmas.shape[-1] - 1) if hasattr(sigmas, "shape") and len(sigmas.shape) > 0 else 1)
+            step_state = [0, int(total_steps)]
+            self.model_options["_parallel_step_state"] = step_state
 
         with comfy.model_management.cuda_device_context(device):
             try:
@@ -1355,11 +1377,20 @@ class CFGGuider:
                         def sample_callback(step, x0, x, total_steps):
                             user_callback(step, x0, x, total_steps)
                             comfy.xla.step_sync()
+                if step_state is not None:
+                    inner_callback = sample_callback
+                    def sample_callback(step, x0, x, total_steps):
+                        step_state[0] = step + 1
+                        if total_steps:
+                            step_state[1] = total_steps
+                        if inner_callback is not None:
+                            return inner_callback(step, x0, x, total_steps)
                 output = self.inner_sample(noise, latent_image, device, sampler, sigmas, denoise_mask, sample_callback, disable_pbar, seed, latent_shapes=latent_shapes)
                 if is_xla_run:
                     comfy.xla.step_sync()
             finally:
                 self._latent_is_nonzero = None
+                self.model_options.pop("_parallel_step_state", None)
                 thread_pool = self.model_options.pop("multigpu_thread_pool", None)
                 if thread_pool is not None:
                     thread_pool.shutdown()

@@ -90,8 +90,9 @@ python3 main.py --xla --xla-eager-compile
 | `--xla-spmd-memory-fraction F` | — | 手动指定 SPMD 模式可用 HBM 比例 `(0..1]`（默认按 TPU 芯片代际自动推断）。 |
 | `--xla-memory-limit GB` | — | 手动指定 XLA 设备显存上限（单位 GB）。 |
 | `--parallel-devices [N]` | — | 自动启用多 GPU / 多 XLA 单图并行，最多使用 `N` 张设备（省略或填 `0` 表示全部可用设备）。 |
-| `--parallel-mode MODE` | — | 多设备单图并行策略：`auto`（默认）、`cfg`（仅 CFG 分支并行）、`spatial`（CFG + 重叠空间分条并行）。 |
+| `--parallel-mode MODE` | — | 多设备单图并行策略：`auto`（默认）、`cfg`（仅 CFG 分支并行）、`spatial`（单图左右/上下重叠半幅分条并行）。 |
 | `--parallel-spatial-overlap PX` | — | 空间分条并行的潜空间重叠边缘宽度（默认 `8`）。 |
+| `--parallel-spatial-start-percent R` | — | 前段全图布局预热步数比例（`0.0..1.0`，默认 `0.2`），先锁定全局构图再切分为左右/上下半幅并行；设为 `0.0` 则从第 0 步起直接切分。 |
 | `--supports-fp8-compute` | — | 在支持原生 FP8 的硬件（如 TPU v5p/v6e、H100）上显式开启 FP8 计算。 |
 
 ## 环境安装
