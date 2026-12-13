@@ -69,14 +69,19 @@ class Latent2RGBPreviewer(LatentPreviewer):
     def decode_latent_to_preview(self, x0):
         if self.latent_rgb_factors_reshape is not None:
             x0 = self.latent_rgb_factors_reshape(x0)
-        self.latent_rgb_factors = self.latent_rgb_factors.to(dtype=x0.dtype, device=x0.device)
-        if self.latent_rgb_factors_bias is not None:
-            self.latent_rgb_factors_bias = self.latent_rgb_factors_bias.to(dtype=x0.dtype, device=x0.device)
 
         if x0.ndim == 5:
             x0 = x0[0, :, 0]
         else:
             x0 = x0[0]
+
+        # Keep lightweight preview math off the XLA HLO graph to prevent extra compilations.
+        if comfy.model_management.is_device_xla(x0.device):
+            x0 = x0.to(device="cpu", dtype=torch.float32)
+
+        self.latent_rgb_factors = self.latent_rgb_factors.to(dtype=x0.dtype, device=x0.device)
+        if self.latent_rgb_factors_bias is not None:
+            self.latent_rgb_factors_bias = self.latent_rgb_factors_bias.to(dtype=x0.dtype, device=x0.device)
 
         latent_image = torch.nn.functional.linear(x0.movedim(0, -1), self.latent_rgb_factors, bias=self.latent_rgb_factors_bias)
         # latent_image = x0[0].permute(1, 2, 0) @ self.latent_rgb_factors
@@ -144,6 +149,7 @@ def prepare_callback(model, steps, x0_output_dict=None):
             comfy.xla.step_sync()
 
         pbar.update_absolute(step + 1, total_steps, preview_bytes)
+    callback._comfy_xla_syncs = True
     return callback
 
 def set_preview_method(override: str = None):

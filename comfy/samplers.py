@@ -413,6 +413,56 @@ def _calc_cond_batch_multigpu(model: BaseModel, conds: list[list[dict]], x_in: t
     device_load: dict[torch.device, int] = {d: 0 for d in devices}
 
     total_conds = sum(len(to_run) for to_run in hooked_to_run.values())
+
+    # Single-image spatial strip parallelism: when more devices are available than CFG/cond
+    # branches (e.g., CFG=1 or 4+ GPUs/TPUs on a single image), split the image latent into
+    # overlapped feathered strips so all devices compute the same image simultaneously.
+    parallel_mode = model_options.get("parallel_mode", comfy.model_management.args.parallel_mode)
+    spatial_overlap = model_options.get("parallel_spatial_overlap", comfy.model_management.args.parallel_spatial_overlap)
+    if (
+        len(devices) > total_conds > 0
+        and parallel_mode in ("auto", "spatial")
+        and x_in.ndim == 4
+    ):
+        tiles_per_cond = len(devices) // total_conds
+        h_len, w_len = x_in.shape[2], x_in.shape[3]
+        split_axis = 3 if w_len >= h_len else 2
+        axis_len = w_len if split_axis == 3 else h_len
+        min_len = max(16, tiles_per_cond * 8) if parallel_mode == "spatial" else max(64, tiles_per_cond * 16)
+        can_spatial_split = (
+            tiles_per_cond >= 2
+            and axis_len >= min_len
+            and all(
+                p.area is None and p.control is None and p.patches is None
+                for to_run in hooked_to_run.values()
+                for p, _ in to_run
+            )
+        )
+        if can_spatial_split:
+            tiles = comfy.multigpu.compute_spatial_tiles(axis_len, tiles_per_cond, overlap=spatial_overlap, align=8)
+            if len(tiles) >= 2:
+                blend_weights = comfy.multigpu.build_tile_blend_weights(
+                    tiles, axis=split_axis, ndim=4, device=x_in.device, dtype=x_in.dtype
+                )
+                expanded_hooked: dict[comfy.hooks.HookGroup, list[tuple[tuple, int]]] = {}
+                for hooks, to_run in hooked_to_run.items():
+                    expanded_list = []
+                    for p, cond_idx in to_run:
+                        for (start, end), w_mask in zip(tiles, blend_weights):
+                            tile_x = p.input_x.narrow(split_axis, start, end - start)
+                            if split_axis == 2:
+                                tile_area = [end - start, w_len, start, 0]
+                            else:
+                                tile_area = [h_len, end - start, 0, start]
+                            if torch.is_tensor(p.mult):
+                                tile_mult = p.mult.narrow(split_axis, start, end - start) * w_mask
+                            else:
+                                tile_mult = w_mask * p.mult
+                            expanded_list.append((p._replace(input_x=tile_x, mult=tile_mult, area=tile_area), cond_idx))
+                    expanded_hooked[hooks] = expanded_list
+                hooked_to_run = expanded_hooked
+                total_conds = sum(len(to_run) for to_run in hooked_to_run.values())
+
     conds_per_device = max(1, math.ceil(total_conds / len(devices)))
 
     def next_available_device(start: int) -> tuple[int, torch.device]:
@@ -533,15 +583,14 @@ def _calc_cond_batch_multigpu(model: BaseModel, conds: list[list[dict]], x_in: t
                         c['control'] = device_control.get_control(input_x, timestep_, c, len(cond_or_uncond), transformer_options)
 
                     if 'model_function_wrapper' in model_options:
-                        output = model_options['model_function_wrapper'](model_current.apply_model, {"input": input_x, "timestep": timestep_, "c": c, "cond_or_uncond": cond_or_uncond}).to(output_device).chunk(batch_chunks)
+                        raw_output = model_options['model_function_wrapper'](model_current.apply_model, {"input": input_x, "timestep": timestep_, "c": c, "cond_or_uncond": cond_or_uncond})
                     else:
-                        output = model_current.apply_model(input_x, timestep_, **c).to(output_device).chunk(batch_chunks)
-                    # TODO: non-NVIDIA support -- the `.to(output_device)` copies
-                    # above are async on CUDA, so the main thread's aggregation
-                    # could race with in-flight transfers. CUDA-only QA has not
-                    # surfaced this in practice, but before extending multigpu
-                    # beyond NVIDIA add a `torch.cuda.synchronize(output_device)`
-                    # here (guarded by `output_device.type == "cuda"`).
+                        raw_output = model_current.apply_model(input_x, timestep_, **c)
+                    if device != output_device:
+                        comfy.multigpu.synchronize_device(device)
+                        output = raw_output.to(output_device).chunk(batch_chunks)
+                    else:
+                        output = raw_output.chunk(batch_chunks)
                     results.append(thread_result(output, mult, area, batch_chunks, cond_or_uncond))
         except Exception as e:
             results.append(thread_result(None, None, None, None, None, error=e))
@@ -1232,8 +1281,12 @@ class CFGGuider:
     def inner_sample(self, noise, latent_image, device, sampler, sigmas, denoise_mask, callback, disable_pbar, seed, latent_shapes=None):
         self.inner_model.latent_shapes = latent_shapes
 
-        if latent_image is not None and torch.count_nonzero(latent_image) > 0: #Don't shift the empty latent image.
-            latent_image = self.inner_model.process_latent_in(latent_image)
+        latent_is_nonzero = getattr(self, "_latent_is_nonzero", None)
+        if latent_image is not None:
+            if latent_is_nonzero is None:
+                latent_is_nonzero = bool(torch.count_nonzero(latent_image) > 0)
+            if latent_is_nonzero: #Don't shift the empty latent image.
+                latent_image = self.inner_model.process_latent_in(latent_image)
 
         self.conds = process_conds(self.inner_model, noise, self.conds, device, latent_image, denoise_mask, seed, latent_shapes=latent_shapes)
 
@@ -1270,6 +1323,16 @@ class CFGGuider:
 
         with comfy.model_management.cuda_device_context(device):
             try:
+                # Check emptiness on CPU before moving latent_image to XLA so XLA does not
+                # compile and execute a throwaway HLO graph solely for count_nonzero().
+                self._latent_is_nonzero = None
+                if (
+                    latent_image is not None
+                    and isinstance(latent_image, torch.Tensor)
+                    and comfy.model_management.is_device_cpu(latent_image.device)
+                ):
+                    self._latent_is_nonzero = bool(torch.count_nonzero(latent_image).item())
+
                 noise = noise.to(device=device, dtype=torch.float32)
                 latent_image = latent_image.to(device=device, dtype=torch.float32)
                 sigmas = sigmas.to(device)
@@ -1279,15 +1342,24 @@ class CFGGuider:
                 for multigpu_patcher in multigpu_patchers:
                     multigpu_patcher.pre_run()
                 sample_callback = callback
-                if comfy.model_management.xla_mode() and comfy.model_management.is_device_xla(device):
+                is_xla_run = comfy.model_management.xla_mode() and comfy.model_management.is_device_xla(device)
+                if is_xla_run:
                     comfy.xla.prepare_model_for_sampling(self.model_patcher)
+                    for multigpu_patcher in multigpu_patchers:
+                        comfy.xla.prepare_model_for_sampling(multigpu_patcher)
                     if sample_callback is None:
                         def sample_callback(step, x0, x, total_steps):
                             comfy.xla.step_sync()
+                    elif not getattr(sample_callback, "_comfy_xla_syncs", False):
+                        user_callback = sample_callback
+                        def sample_callback(step, x0, x, total_steps):
+                            user_callback(step, x0, x, total_steps)
+                            comfy.xla.step_sync()
                 output = self.inner_sample(noise, latent_image, device, sampler, sigmas, denoise_mask, sample_callback, disable_pbar, seed, latent_shapes=latent_shapes)
-                if comfy.model_management.xla_mode() and comfy.model_management.is_device_xla(device):
+                if is_xla_run:
                     comfy.xla.step_sync()
             finally:
+                self._latent_is_nonzero = None
                 thread_pool = self.model_options.pop("multigpu_thread_pool", None)
                 if thread_pool is not None:
                     thread_pool.shutdown()
@@ -1320,6 +1392,8 @@ class CFGGuider:
                 x0 = comfy.nested_tensor.NestedTensor(comfy.utils.unpack_latents(x0, latent_shapes))
                 x = comfy.nested_tensor.NestedTensor(comfy.utils.unpack_latents(x, latent_shapes))
                 return packed_callback(step, x0, x, total_steps)
+            if getattr(packed_callback, "_comfy_xla_syncs", False):
+                callback._comfy_xla_syncs = True
 
         if denoise_mask is not None:
             if denoise_mask.is_nested:
@@ -1345,11 +1419,17 @@ class CFGGuider:
             self.conds[k] = list(map(lambda a: a.copy(), self.original_conds[k]))
         preprocess_conds_hooks(self.conds)
 
+        orig_model_patcher = self.model_patcher
+        orig_model_options = self.model_options
+        orig_hook_mode = self.model_patcher.hook_mode
         try:
-            orig_model_options = self.model_options
+            if comfy.model_management.args.parallel_devices is not None:
+                self.model_patcher = comfy.multigpu.auto_attach_parallel_devices(
+                    self.model_patcher, comfy.model_management.args.parallel_devices
+                )
+                orig_hook_mode = self.model_patcher.hook_mode
             self.model_options = comfy.model_patcher.create_model_options_clone(self.model_options)
             # if one hook type (or just None), then don't bother caching weights for hooks (will never change after first step)
-            orig_hook_mode = self.model_patcher.hook_mode
             if get_total_hook_groups_in_conds(self.conds) <= 1:
                 self.model_patcher.hook_mode = comfy.hooks.EnumHookMode.MinVram
             comfy.sampler_helpers.prepare_model_patcher(self.model_patcher, self.conds, self.model_options)
@@ -1365,6 +1445,7 @@ class CFGGuider:
             self.model_options = orig_model_options
             self.model_patcher.hook_mode = orig_hook_mode
             self.model_patcher.restore_hook_patches()
+            self.model_patcher = orig_model_patcher
 
         del self.conds
 

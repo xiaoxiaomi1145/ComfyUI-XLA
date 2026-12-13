@@ -12,6 +12,7 @@ import comfy.utils
 import comfy.patcher_extension
 import comfy.model_management
 import comfy.model_prefetch
+import comfy.xla
 
 
 class MultiGPUThreadPool:
@@ -61,7 +62,8 @@ class MultiGPUThreadPool:
                 except Exception as e:
                     result_q.put((None, e))
         finally:
-            comfy.model_prefetch.cleanup_malloc_graph()
+            if comfy.model_management.is_device_cuda(device):
+                comfy.model_prefetch.cleanup_malloc_graph()
 
     def submit(self, device: torch.device, fn, *args, **kwargs):
         self._work_queues[device].put((fn, args, kwargs))
@@ -252,3 +254,111 @@ def round_preserved(values: list[float]):
         index = fractional[i][0]
         floored[index] += 1
     return floored
+
+
+def synchronize_device(device: torch.device) -> None:
+    """Ensure pending device work completes before cross-device aggregation."""
+    if comfy.model_management.is_device_cuda(device):
+        torch.cuda.synchronize(device)
+    elif comfy.model_management.is_device_xpu(device):
+        torch.xpu.synchronize(device)
+    elif comfy.model_management.is_device_npu(device):
+        torch.npu.synchronize(device)
+    elif comfy.model_management.is_device_xla(device):
+        comfy.xla.step_sync()
+
+
+def compute_spatial_tiles(length: int, num_tiles: int, overlap: int = 8, align: int = 8) -> list[tuple[int, int]]:
+    """Split a spatial dimension `length` into `num_tiles` overlapped `[start, end)` intervals.
+
+    Boundaries are snapped toward `align` multiples where possible so UNet/DiT
+    patchification stays aligned and avoids shape-change recompilations.
+    """
+    if num_tiles <= 1 or length <= 0:
+        return [(0, length)]
+
+    overlap = max(0, int(overlap))
+    align = max(1, int(align))
+    half_ov = overlap // 2
+
+    # Compute base partition points
+    cuts = [0]
+    for i in range(1, num_tiles):
+        raw = round(length * i / num_tiles)
+        snapped = round(raw / align) * align if align > 1 else raw
+        snapped = max(cuts[-1] + align, min(length - align * (num_tiles - i), snapped))
+        cuts.append(snapped)
+    cuts.append(length)
+
+    tiles: list[tuple[int, int]] = []
+    for i in range(num_tiles):
+        s = cuts[i]
+        e = cuts[i + 1]
+        if i > 0 and half_ov > 0:
+            s = max(0, s - half_ov)
+            if align > 1:
+                s = (s // align) * align
+        if i < num_tiles - 1 and half_ov > 0:
+            e = min(length, e + half_ov)
+            if align > 1:
+                e = min(length, ((e + align - 1) // align) * align)
+        if e <= s:
+            return [(0, length)]
+        tiles.append((s, e))
+
+    return tiles
+
+
+def build_tile_blend_weights(
+    tiles: list[tuple[int, int]],
+    axis: int,
+    ndim: int,
+    device: torch.device,
+    dtype: torch.dtype,
+) -> list[torch.Tensor]:
+    """Create broadcastable smooth linear feather weights for overlapped spatial tiles."""
+    weights: list[torch.Tensor] = []
+    num_tiles = len(tiles)
+    for idx, (start, end) in enumerate(tiles):
+        tile_len = end - start
+        w = torch.ones(tile_len, device=device, dtype=dtype)
+        if idx > 0:
+            left_ov = min(tile_len, max(0, tiles[idx - 1][1] - start))
+            if left_ov > 0:
+                ramp = torch.linspace(0.0, 1.0, left_ov + 2, device=device, dtype=dtype)[1:-1]
+                w[:left_ov] *= ramp
+        if idx < num_tiles - 1:
+            right_ov = min(tile_len, max(0, end - tiles[idx + 1][0]))
+            if right_ov > 0:
+                ramp = torch.linspace(1.0, 0.0, right_ov + 2, device=device, dtype=dtype)[1:-1]
+                w[tile_len - right_ov:] *= ramp
+        shape = [1] * ndim
+        shape[axis] = tile_len
+        weights.append(w.view(*shape))
+    return weights
+
+
+def auto_attach_parallel_devices(model: ModelPatcher, max_devices: int | None) -> ModelPatcher:
+    """Attach multigpu clones automatically when `--parallel-devices` is configured.
+
+    Skips when XLA SPMD is active (SPMD already shards single-image compute across all
+    XLA chips inside one logical device) or when fewer than 2 devices are visible.
+    """
+    if max_devices is None:
+        return model
+    if comfy.model_management.xla_mode() and comfy.xla.is_spmd_enabled():
+        return model
+    if len(model.get_additional_models_with_key("multigpu")) > 0:
+        return model
+
+    all_devices = comfy.model_management.get_all_torch_devices(exclude_current=False)
+    if len(all_devices) <= 1:
+        return model
+
+    target_count = len(all_devices) if max_devices <= 0 else min(max_devices, len(all_devices))
+    if target_count <= 1:
+        return model
+
+    logging.info("Auto-enabling single-image parallel execution across %d devices.", target_count)
+    return create_multigpu_deepclones(model, target_count, reuse_loaded=True)
+

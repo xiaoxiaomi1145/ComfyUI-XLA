@@ -145,8 +145,10 @@ except:
 if (args.xla or args.xla_spmd) and not args.cpu:
     comfy.xla.initialize(
         spmd=args.xla_spmd,
+        spmd_mode=args.xla_spmd_mode,
         eager=args.xla_eager,
         eager_compile=args.xla_eager_compile,
+        compile_model=args.xla_compile_model,
         cache_dir=args.xla_cache_dir,
         spmd_memory_fraction=args.xla_spmd_memory_fraction,
         memory_limit_gb=args.xla_memory_limit,
@@ -1057,6 +1059,12 @@ def load_models_gpu(models, memory_required=0, force_patch_weights=False, minimu
             if lowvram_model_memory == 0:
                 lowvram_model_memory = 0.1
 
+            # On XLA, layer-by-layer CPU<->XLA weight offloading fragments HLO graphs and causes
+            # severe recompilation stalls. Keep models fully resident whenever they fit.
+            if is_device_xla(torch_dev) and vram_set_state == VRAMState.NORMAL_VRAM:
+                if loaded_model.model_memory_required(torch_dev) <= lowvram_model_memory:
+                    lowvram_model_memory = 0
+
         if vram_set_state == VRAMState.NO_VRAM:
             lowvram_model_memory = 0.1
 
@@ -1546,6 +1554,14 @@ def reset_cast_buffers():
 
     LARGEST_CASTED_WEIGHT = (None, 0)
     LARGEST_AIMDO_CASTED_WEIGHT = (None, 0)
+    if (
+        xla_mode()
+        and not STREAM_CAST_BUFFERS
+        and not STREAM_AIMDO_CAST_BUFFERS
+        and not DIRTY_MMAPS
+        and not CROSS_STEP_STATE
+    ):
+        return
     for offload_stream in set(STREAM_CAST_BUFFERS) | set(STREAM_AIMDO_CAST_BUFFERS):
         if offload_stream is not None:
             offload_stream.synchronize()
@@ -1973,7 +1989,9 @@ def get_free_memory(dev=None, torch_free_too=False):
     elif is_device_xla(dev):
         mem_reserved, mem_total = comfy.xla.get_memory_info(dev)
         mem_free_total = max(0, mem_total - mem_reserved)
-        mem_free_torch = mem_free_total
+        # XLA does not maintain a separate PyTorch CUDA caching allocator free pool;
+        # reporting 0 prevents free_memory() from triggering redundant soft_empty_cache() stalls.
+        mem_free_torch = 0
     else:
         if is_intel_xpu():
             stats = torch.xpu.memory_stats(dev)

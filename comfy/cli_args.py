@@ -231,13 +231,19 @@ parser.add_argument("--log-stdout", action="store_true", help="Send normal proce
 
 xla_group = parser.add_mutually_exclusive_group()
 xla_group.add_argument("--xla", action="store_true", help="Use XLA devices (TPUs/GPUs via PyTorch/XLA) for everything.")
-xla_group.add_argument("--xla-spmd", "--xla_spmd", dest="xla_spmd", action="store_true", help="Use XLA devices with SPMD/FSDPv2 multi-device sharding.")
+xla_group.add_argument("--xla-spmd", "--xla_spmd", dest="xla_spmd", action="store_true", help="Use XLA devices with SPMD multi-device sharding.")
 
+parser.add_argument("--xla-spmd-mode", type=str, choices=["auto", "tp", "fsdp", "hybrid"], default="auto", help="Multi-TPU SPMD strategy for single-image parallelism: 'tp' (Tensor Parallel across all chips), 'fsdp' (FSDPv2 weight sharding), 'hybrid' (2D DP x TP mesh), or 'auto' (tp for <=4 chips, hybrid for 8+ chips).")
+parser.add_argument("--xla-compile-model", "--xla_compile_model", dest="xla_compile_model", action="store_true", help="Compile diffusion models with torch_xla.compile / openxla to reduce per-step tracing and recompilation overhead.")
 parser.add_argument("--xla-eager", "--xla_eager", dest="xla_eager", action="store_true", help="Enable experimental PyTorch/XLA eager mode (requires --xla or --xla-spmd).")
 parser.add_argument("--xla-eager-compile", "--xla_eager_compile", dest="xla_eager_compile", action="store_true", help="Enable experimental PyTorch/XLA eager mode and compile diffusion models with XLA (requires --xla or --xla-spmd).")
 parser.add_argument("--xla-cache-dir", type=str, default=None, help="Directory for the persistent XLA HLO compilation cache. Pass 'none' to disable.")
 parser.add_argument("--xla-spmd-memory-fraction", type=float, default=None, help="Override usable HBM fraction (0..1] reported under XLA SPMD mode.")
 parser.add_argument("--xla-memory-limit", type=float, default=None, help="Override reported XLA device memory limit in GB.")
+
+parser.add_argument("--parallel-devices", type=int, nargs="?", const=0, default=None, metavar="MAX_DEVICES", help="Automatically parallelize single-image sampling across up to N GPUs or XLA devices (omit N or pass 0 to use all visible devices).")
+parser.add_argument("--parallel-mode", type=str, choices=["auto", "cfg", "spatial"], default="auto", help="Single-image multi-device parallel strategy: 'cfg' (split pos/neg CFG branches), 'spatial' (CFG + overlapped spatial strips across remaining devices), or 'auto'.")
+parser.add_argument("--parallel-spatial-overlap", type=int, default=8, metavar="LATENT_PX", help="Overlap width in latent pixels used to blend spatial parallel strips seamlessly (default: 8).")
 
 
 # The default built-in provider hosted under web/
@@ -309,9 +315,13 @@ if args.max_concurrent_workflows < 1:
 
 if args.xla_eager_compile:
     args.xla_eager = True
+    args.xla_compile_model = True
 
-if (args.xla_eager or args.xla_eager_compile) and not (args.xla or args.xla_spmd):
-    parser.error("--xla-eager and --xla-eager-compile require --xla or --xla-spmd")
+if (args.xla_eager or args.xla_eager_compile or args.xla_compile_model) and not (args.xla or args.xla_spmd):
+    parser.error("--xla-eager, --xla-eager-compile, and --xla-compile-model require --xla or --xla-spmd")
+
+if args.parallel_spatial_overlap < 0:
+    parser.error("--parallel-spatial-overlap must be >= 0")
 
 if args.high_ram:
     args.cache_classic = True

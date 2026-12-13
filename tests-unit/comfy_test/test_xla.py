@@ -7,6 +7,7 @@ import torch
 
 import comfy.cli_args as cli_args
 import comfy.model_management as model_management
+import comfy.multigpu as comfy_multigpu
 import comfy.xla as comfy_xla
 
 
@@ -54,11 +55,13 @@ def _install_fake_torch_xla(
         "cache": [],
         "use_spmd": 0,
         "global_mesh": None,
+        "mark_sharding": [],
         "eager_mode": [],
         "sync": [],
         "mark_step": 0,
         "wait_device_ops": 0,
         "compiled": [],
+        "tpu_info_queries": 0,
     }
 
     if supports_readonly_cache:
@@ -88,7 +91,12 @@ def _install_fake_torch_xla(
     def set_global_mesh(mesh):
         calls["global_mesh"] = mesh
 
+    def mark_sharding(tensor, mesh, spec):
+        calls["mark_sharding"].append((tuple(tensor.shape), spec))
+        return tensor
+
     spmd_mod.set_global_mesh = set_global_mesh
+    spmd_mod.mark_sharding = mark_sharding
 
     if supports_eager:
         def eager_mode(enable):
@@ -157,7 +165,11 @@ def _install_fake_torch_xla(
         tpu_dev = types.ModuleType("tpu_info.device")
         tpu_metrics = types.ModuleType("tpu_info.metrics")
 
-        tpu_dev.get_local_chips = lambda: (chip_type, num_devices)
+        def get_local_chips():
+            calls["tpu_info_queries"] += 1
+            return (chip_type, num_devices)
+
+        tpu_dev.get_local_chips = get_local_chips
         usages = chip_usages or [
             types.SimpleNamespace(memory_usage=2 * 1024**3, total_memory=16 * 1024**3)
             for _ in range(num_devices)
@@ -186,17 +198,36 @@ def _reset_xla_state():
     comfy_xla.reset_state()
 
 
-def test_cli_args_xla_parsing_and_aliases():
-    parsed = cli_args.parser.parse_args(["--xla", "--xla-cache-dir", "/tmp/my_xla", "--xla-memory-limit", "32"])
+def test_cli_args_xla_and_parallel_parsing():
+    parsed = cli_args.parser.parse_args([
+        "--xla",
+        "--xla-compile-model",
+        "--xla-cache-dir", "/tmp/my_xla",
+        "--xla-memory-limit", "32",
+        "--parallel-devices", "4",
+        "--parallel-mode", "spatial",
+        "--parallel-spatial-overlap", "12",
+    ])
     assert parsed.xla is True
     assert parsed.xla_spmd is False
+    assert parsed.xla_compile_model is True
     assert parsed.xla_cache_dir == "/tmp/my_xla"
     assert parsed.xla_memory_limit == 32.0
+    assert parsed.parallel_devices == 4
+    assert parsed.parallel_mode == "spatial"
+    assert parsed.parallel_spatial_overlap == 12
 
-    # Legacy underscore aliases remain supported
-    parsed_legacy = cli_args.parser.parse_args(["--xla_spmd", "--xla_eager", "--xla_eager_compile"])
+    # Bare --parallel-devices sets const=0 (use all visible devices)
+    parsed_all = cli_args.parser.parse_args(["--parallel-devices"])
+    assert parsed_all.parallel_devices == 0
+
+    # Legacy underscore aliases and spmd modes remain supported
+    parsed_legacy = cli_args.parser.parse_args([
+        "--xla_spmd", "--xla-spmd-mode", "hybrid", "--xla_eager", "--xla_eager_compile"
+    ])
     assert parsed_legacy.xla is False
     assert parsed_legacy.xla_spmd is True
+    assert parsed_legacy.xla_spmd_mode == "hybrid"
     assert parsed_legacy.xla_eager is True
     assert parsed_legacy.xla_eager_compile is True
 
@@ -247,27 +278,83 @@ def test_xla_initialize_modern_and_legacy_apis(monkeypatch, tmp_path):
     assert calls_legacy["wait_device_ops"] == 1
 
 
-def test_xla_spmd_memory_reporting_and_fallback(monkeypatch):
-    # Modern TPU v5e uses 0.85 default fraction under SPMD
+def test_xla_spmd_tensor_parallel_fsdp_and_hybrid_modes(monkeypatch):
+    class ToyDiT(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.to_q = torch.nn.Linear(512, 512)
+            self.to_out = torch.nn.Linear(512, 512)
+            self.fc1 = torch.nn.Linear(512, 1024)
+            self.fc2 = torch.nn.Linear(1024, 512)
+            self.tiny_proj = torch.nn.Linear(16, 16)  # below min dim -> not sharded
+
+    # 4 chips auto -> TP (1, 4) for maximum single-image speed
     calls, FakeFSDPv2 = _install_fake_torch_xla(
         monkeypatch, num_devices=4, with_tpu_info=True, chip_type="v5e"
     )
-    comfy_xla.initialize(spmd=True, cache_dir="none")
-    assert calls["use_spmd"] == 1
-    assert calls["global_mesh"].mesh_shape == (4, 1)
+    comfy_xla.initialize(spmd=True, spmd_mode="auto", cache_dir="none")
+    assert calls["global_mesh"].mesh_shape == (1, 4)
     assert calls["global_mesh"].axis_names == ("fsdp", "model")
     assert len(comfy_xla.get_all_devices()) == 1
 
+    patcher_tp = types.SimpleNamespace(model=types.SimpleNamespace(diffusion_model=ToyDiT()))
+    assert comfy_xla.maybe_wrap_spmd(patcher_tp) is True
+    # Column-parallel for to_q/fc1, row-parallel for to_out/fc2, tiny_proj untouched
+    assert calls["mark_sharding"] == [
+        ((512, 512), ("model", None)),
+        ((512, 512), (None, "model")),
+        ((1024, 512), ("model", None)),
+        ((512, 1024), (None, "model")),
+    ]
+    # Idempotent on second call
+    assert comfy_xla.maybe_wrap_spmd(patcher_tp) is False
+    assert len(calls["mark_sharding"]) == 4
+
+    # 8 chips auto -> Hybrid (2, 4) combining FSDPv2 + 4-way TP
+    comfy_xla.reset_state()
+    calls8, FakeFSDPv2_8 = _install_fake_torch_xla(
+        monkeypatch, num_devices=8, with_tpu_info=True, chip_type="v5e"
+    )
+    comfy_xla.initialize(spmd=True, spmd_mode="auto", cache_dir="none")
+    assert calls8["global_mesh"].mesh_shape == (2, 4)
+    patcher_hyb = types.SimpleNamespace(model=types.SimpleNamespace(diffusion_model=ToyDiT()))
+    assert comfy_xla.maybe_wrap_spmd(patcher_hyb) is True
+    assert len(calls8["mark_sharding"]) == 4
+    assert isinstance(patcher_hyb.model.diffusion_model, FakeFSDPv2_8)
+
+    # Explicit fsdp mode -> (4, 1) + FSDPv2 only
+    comfy_xla.reset_state()
+    calls_fsdp, FakeFSDPv2_f = _install_fake_torch_xla(
+        monkeypatch, num_devices=4, with_tpu_info=True, chip_type="v5e"
+    )
+    comfy_xla.initialize(spmd=True, spmd_mode="fsdp", cache_dir="none")
+    assert calls_fsdp["global_mesh"].mesh_shape == (4, 1)
+    patcher_fsdp = types.SimpleNamespace(model=types.SimpleNamespace(diffusion_model=ToyDiT()))
+    assert comfy_xla.maybe_wrap_spmd(patcher_fsdp) is True
+    assert calls_fsdp["mark_sharding"] == []
+    assert isinstance(patcher_fsdp.model.diffusion_model, FakeFSDPv2_f)
+
+
+def test_xla_spmd_memory_reporting_ttl_cache_and_fallback(monkeypatch):
+    # Modern TPU v5e uses 0.85 default fraction under SPMD and caches memory queries briefly
+    calls, _ = _install_fake_torch_xla(
+        monkeypatch, num_devices=4, with_tpu_info=True, chip_type="v5e"
+    )
+    comfy_xla.initialize(spmd=True, cache_dir="none")
+
     used, total = comfy_xla.get_memory_info()
+    used2, total2 = comfy_xla.get_memory_info()
     assert isinstance(used, int) and isinstance(total, int)
     assert total == int(4 * 16 * 1024**3 * 0.85)
     assert used == int(4 * 2 * 1024**3 * 0.85)
+    assert (used, total) == (used2, total2)
+    # Second call served from TTL cache without hitting tpu-info again
+    assert calls["tpu_info_queries"] == 1
 
-    # FSDPv2 wrapping is idempotent
-    patcher = types.SimpleNamespace(model=types.SimpleNamespace(diffusion_model=torch.nn.Linear(4, 4)))
-    assert comfy_xla.maybe_wrap_spmd(patcher) is True
-    assert isinstance(patcher.model.diffusion_model, FakeFSDPv2)
-    assert comfy_xla.maybe_wrap_spmd(patcher) is False
+    # soft_empty_cache invalidates memory cache
+    comfy_xla.soft_empty_cache()
+    comfy_xla.get_memory_info()
+    assert calls["tpu_info_queries"] == 2
 
     # Legacy TPU v3 uses 1/3 fraction unless overridden
     comfy_xla.reset_state()
@@ -276,7 +363,7 @@ def test_xla_spmd_memory_reporting_and_fallback(monkeypatch):
     _, total_v3 = comfy_xla.get_memory_info()
     assert total_v3 == int(8 * 16 * 1024**3 * (1.0 / 3.0))
 
-    # Missing tpu-info does NOT crash; falls back cleanly to --xla-memory-limit or xm/RAM
+    # Missing tpu-info does NOT crash; falls back cleanly to --xla-memory-limit
     comfy_xla.reset_state()
     _install_fake_torch_xla(
         monkeypatch,
@@ -298,9 +385,10 @@ def test_xla_eager_and_compile_modes(monkeypatch):
     comfy_xla.step_sync()
     assert calls["sync"] == []
 
+    # --xla-compile-model works even without eager mode
     comfy_xla.reset_state()
     calls2, _ = _install_fake_torch_xla(monkeypatch, modern_api=True, supports_eager=True)
-    comfy_xla.initialize(eager=True, eager_compile=True, cache_dir="none")
+    comfy_xla.initialize(eager=False, compile_model=True, cache_dir="none")
     mod = torch.nn.Linear(4, 4)
     patcher = types.SimpleNamespace(model=types.SimpleNamespace(diffusion_model=mod))
     comfy_xla.prepare_model_for_sampling(patcher)
@@ -308,12 +396,11 @@ def test_xla_eager_and_compile_modes(monkeypatch):
     # Idempotent on second call
     comfy_xla.prepare_model_for_sampling(patcher)
     assert len(calls2["compiled"]) == 1
-    # Eager+compile still performs step_sync
     comfy_xla.step_sync()
     assert calls2["sync"] == [False]
 
 
-def test_model_management_xla_integration(monkeypatch):
+def test_model_management_xla_integration_and_no_wasted_stalls(monkeypatch):
     calls, _ = _install_fake_torch_xla(monkeypatch, modern_api=True, num_devices=2)
     comfy_xla.initialize(cache_dir="none")
 
@@ -342,7 +429,15 @@ def test_model_management_xla_integration(monkeypatch):
     assert total == 16 * 1024**3
     assert torch_total == 2 * 1024**3
     assert free == 14 * 1024**3
-    assert torch_free == 14 * 1024**3
+    # torch_free is 0 on XLA so free_memory() never triggers spurious soft_empty_cache stalls
+    assert torch_free == 0
+
+    # reset_cast_buffers short-circuits on XLA with zero sync calls when buffers are empty
+    monkeypatch.setattr(model_management, "STREAM_CAST_BUFFERS", {})
+    monkeypatch.setattr(model_management, "STREAM_AIMDO_CAST_BUFFERS", {})
+    monkeypatch.setattr(model_management, "DIRTY_MMAPS", set())
+    model_management.reset_cast_buffers()
+    assert calls["sync"] == []
 
     assert model_management.should_use_fp16(dev) is False
     assert model_management.should_use_bf16(dev) is True
@@ -380,7 +475,7 @@ def test_latent_preview_prepare_callback_xla_and_non_xla(monkeypatch):
     import latent_preview
 
     calls, FakeFSDPv2 = _install_fake_torch_xla(monkeypatch, modern_api=True, num_devices=2)
-    comfy_xla.initialize(spmd=True, cache_dir="none")
+    comfy_xla.initialize(spmd=True, spmd_mode="fsdp", cache_dir="none")
 
     latent_fmt = types.SimpleNamespace(
         taesd_decoder_name=None,
@@ -404,6 +499,7 @@ def test_latent_preview_prepare_callback_xla_and_non_xla(monkeypatch):
     # XLA SPMD mode wraps diffusion_model and syncs on each step
     monkeypatch.setattr(model_management, "cpu_state", model_management.CPUState.XLA)
     cb_xla = latent_preview.prepare_callback(fake_model, steps=2)
+    assert getattr(cb_xla, "_comfy_xla_syncs", False) is True
     assert isinstance(fake_model.model.diffusion_model, FakeFSDPv2)
     cb_xla(0, torch.zeros(1, 4, 4, 4), torch.zeros(1, 4, 4, 4), 2)
     cb_xla(1, torch.zeros(1, 4, 4, 4), torch.zeros(1, 4, 4, 4), 2)
@@ -421,11 +517,11 @@ def test_ops_sdpa_runs_cleanly_in_xla_mode(monkeypatch):
     assert out.shape == q.shape
 
 
-def test_samplers_outer_sample_prepares_xla_and_injects_sync_callback(monkeypatch):
+def test_samplers_outer_sample_dedup_sync_and_cpu_nonzero(monkeypatch):
     import comfy.samplers as comfy_samplers
 
     calls, FakeFSDPv2 = _install_fake_torch_xla(monkeypatch, modern_api=True, num_devices=2)
-    comfy_xla.initialize(spmd=True, cache_dir="none")
+    comfy_xla.initialize(spmd=True, spmd_mode="fsdp", cache_dir="none")
     monkeypatch.setattr(model_management, "cpu_state", model_management.CPUState.XLA)
 
     dev = FakeXLADevice(0)
@@ -457,7 +553,10 @@ def test_samplers_outer_sample_prepares_xla_and_injects_sync_callback(monkeypatc
     )
     monkeypatch.setattr(comfy_samplers, "cast_to_load_options", lambda *a, **kw: None)
 
+    seen_nonzero = []
+
     def fake_inner_sample(noise, latent_image, device, sampler, sigmas, denoise_mask, callback, disable_pbar, seed, latent_shapes=None):
+        seen_nonzero.append(guider._latent_is_nonzero)
         assert callback is not None
         callback(0, latent_image, latent_image, 2)
         callback(1, latent_image, latent_image, 2)
@@ -465,14 +564,109 @@ def test_samplers_outer_sample_prepares_xla_and_injects_sync_callback(monkeypatc
 
     guider.inner_sample = fake_inner_sample
 
+    cpu_latent = torch.zeros(1, 4, 8, 8)
     fake_tensor = Mock()
     fake_tensor.shape = (1, 4, 8, 8)
     fake_tensor.to.return_value = fake_tensor
 
-    out = guider.outer_sample(fake_tensor, fake_tensor, Mock(), fake_tensor, callback=None)
+    # Pass a real CPU tensor for latent_image (patched .to so no real XLA device needed)
+    class TrackedCPUZeroLatent(torch.Tensor):
+        @staticmethod
+        def __new__(cls):
+            return torch.Tensor._make_subclass(cls, torch.zeros(1, 4, 8, 8))
+
+        def to(self, *args, **kwargs):
+            return fake_tensor
+
+    out = guider.outer_sample(fake_tensor, TrackedCPUZeroLatent(), Mock(), fake_tensor, callback=None)
     assert out is fake_tensor
+    assert seen_nonzero == [False]
     assert isinstance(patcher.model.diffusion_model, FakeFSDPv2)
     # 2 step syncs from injected callback + 1 post-sampling sync
     assert calls["sync"] == [False, False, False]
 
+    # When callback already has _comfy_xla_syncs=True, outer_sample does NOT wrap/double-sync
+    calls["sync"].clear()
+    cb_already_syncing = Mock()
+    cb_already_syncing._comfy_xla_syncs = True
+    guider.outer_sample(fake_tensor, cpu_latent if False else TrackedCPUZeroLatent(), Mock(), fake_tensor, callback=cb_already_syncing)
+    assert cb_already_syncing.call_count == 2
+    # Only the 1 post-sampling sync from outer_sample (no extra per-step sync wrapper)
+    assert calls["sync"] == [False]
 
+
+def test_single_image_spatial_parallel_tiles_and_multigpu_execution(monkeypatch):
+    import comfy.samplers as comfy_samplers
+
+    tiles = comfy_multigpu.compute_spatial_tiles(length=64, num_tiles=2, overlap=8, align=8)
+    assert tiles == [(0, 40), (24, 64)]
+
+    weights = comfy_multigpu.build_tile_blend_weights(tiles, axis=3, ndim=4, device=torch.device("cpu"), dtype=torch.float32)
+    acc = torch.zeros(1, 4, 64, 64)
+    for (s, e), w in zip(tiles, weights):
+        acc[:, :, :, s:e] += w
+    assert torch.all(acc > 0)
+
+    # End-to-end single-image (CFG=1) spatial split across 2 devices in _calc_cond_batch_multigpu
+    dev0 = torch.device("cpu")
+
+    class FakeSecondDevice:
+        type = "cpu"
+        index = 1
+
+    dev1 = FakeSecondDevice()
+
+    executed_devices = []
+
+    class IdentityBaseModel:
+        def __init__(self, tag):
+            self.tag = tag
+            self.current_patcher = Mock()
+            self.current_patcher.apply_hooks.return_value = {}
+
+        def memory_required(self, input_shape, cond_shapes=None):
+            return 1024
+
+        def apply_model(self, input_x, timestep, **c):
+            executed_devices.append((self.tag, tuple(input_x.shape)))
+            # Linear elementwise op: tile output equals exact slice of full image * 2.0 + 1.0
+            return input_x * 2.0 + 1.0
+
+    m0 = IdentityBaseModel("dev0")
+    m1 = IdentityBaseModel("dev1")
+
+    x_in = torch.randn(1, 4, 64, 64)
+    timestep = torch.tensor([1.0])
+    cond_entry = {
+        "model_conds": {},
+        "uuid": "u1",
+    }
+    model_options = {
+        "multigpu_clones": {
+            dev0: types.SimpleNamespace(model=m0),
+            dev1: types.SimpleNamespace(model=m1),
+        },
+        "transformer_options": {"sample_sigmas": torch.tensor([1.0, 0.0])},
+        "parallel_mode": "spatial",
+        "parallel_spatial_overlap": 8,
+    }
+
+    # Patch tensor.to so FakeSecondDevice stays on CPU in this unit test
+    orig_to = torch.Tensor.to
+
+    def fake_to(self, *args, **kwargs):
+        if args and args[0] is dev1:
+            return orig_to(self, torch.device("cpu"), *args[1:], **kwargs)
+        if kwargs.get("device") is dev1:
+            kwargs = dict(kwargs, device=torch.device("cpu"))
+        return orig_to(self, *args, **kwargs)
+
+    monkeypatch.setattr(torch.Tensor, "to", fake_to)
+    monkeypatch.setattr(model_management, "get_free_memory", lambda d=None: 16 * 1024**3)
+
+    outputs = comfy_samplers._calc_cond_batch_multigpu(m0, [[cond_entry]], x_in, timestep, model_options)
+    # Both devices ran concurrently on spatial strips of the SAME single image!
+    assert {tag for tag, _ in executed_devices} == {"dev0", "dev1"}
+    assert all(shape == (1, 4, 64, 40) for _, shape in executed_devices)
+    # Feathered recombination matches exact full-image linear transform within floating precision
+    assert torch.allclose(outputs[0], x_in * 2.0 + 1.0, atol=1e-5)
