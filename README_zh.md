@@ -6,6 +6,8 @@
 
 [English](README.md) | **简体中文**
 
+[![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/xiaoxiaomi1145/ComfyUI-XLA/blob/master/notebooks/comfyui_xla_colab.ipynb)
+
 </div>
 
 ## 核心特性与优化
