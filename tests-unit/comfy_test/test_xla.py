@@ -1036,6 +1036,7 @@ def test_colab_notebook_valid_and_torchtpu_launch_cmd(monkeypatch, tmp_path):
     cell5_mod.XLA_COMPILE_MODEL = True
     cmd, env = cell5_mod.build_comfy_cmd_and_env()
     assert "--tpu" in cmd
+    assert "--enable-cors-header" in cmd
     assert "--xla-spmd" not in cmd
     assert "--tpu-eager-mode" in cmd and "defer_and_fuse" in cmd
     assert "--xla-compile-model" in cmd
@@ -1049,10 +1050,13 @@ def test_colab_notebook_valid_and_torchtpu_launch_cmd(monkeypatch, tmp_path):
     assert 'skip_pkgs.add("torchvision")' in cell2_src
     assert "torch_xla[tpu]" in cell2_src  # kept only for legacy PyTorch <= 2.9 fallback
 
-    # Cell 5 must download cloudflared via aria2c multi-threaded downloader with Drive caching
+    # Cell 5 must download cloudflared via aria2c, use HTTP/2 protocol, and offer colab-proxy fallback
     assert "ensure_cloudflared" in cell5_src
     assert '"aria2c"' in cell5_src
     assert '"-x", "16"' in cell5_src
+    assert 'CF_PROTOCOL = "http2"' in cell5_src
+    assert "get_colab_proxy_url" in cell5_src
+
 
 
 
