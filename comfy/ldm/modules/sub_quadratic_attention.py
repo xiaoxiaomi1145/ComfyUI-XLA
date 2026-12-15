@@ -64,7 +64,7 @@ def _summarize_chunk(
     mask,
 ) -> AttnChunk:
     if upcast_attention:
-        autocast_device = query.device.type if query.device.type in ("cuda", "cpu", "xpu", "mps", "xla") else "cuda"
+        autocast_device = query.device.type if query.device.type in ("cuda", "cpu", "xpu", "mps", "xla", "tpu") else "cuda"
         with torch.autocast(enabled=False, device_type=autocast_device):
             query = query.float()
             key_t = key_t.float()
@@ -146,7 +146,7 @@ def _get_attention_scores_no_kv_chunking(
     mask,
 ) -> Tensor:
     if upcast_attention:
-        autocast_device = query.device.type if query.device.type in ("cuda", "cpu", "xpu", "mps", "xla") else "cuda"
+        autocast_device = query.device.type if query.device.type in ("cuda", "cpu", "xpu", "mps", "xla", "tpu") else "cuda"
         with torch.autocast(enabled=False, device_type=autocast_device):
             query = query.float()
             key_t = key_t.float()

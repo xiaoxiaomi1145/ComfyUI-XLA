@@ -81,7 +81,7 @@ try:
                     SDPA_CONTIGUOUS_KV_L2_SIZE = props.L2_cache_size
 
             def scaled_dot_product_attention(q, k, v, *args, **kwargs):
-                if comfy.model_management.is_device_xla(q.device):
+                if comfy.model_management.is_device_xla(q.device) or comfy.model_management.is_device_tpu(q.device):
                     attn_mask = args[0] if len(args) > 0 else kwargs.get("attn_mask")
                     if kwargs.get("enable_gqa", False) and attn_mask is not None:
                         k, v = repeat_kv_for_gqa(k, v, q.shape[-3], -3)

@@ -1,18 +1,20 @@
 """
-PyTorch/XLA runtime integration, multi-TPU single-image parallelism, and
-compilation/compute optimization layer for ComfyUI.
+TPU / XLA runtime integration for ComfyUI supporting both:
+- TorchTPU (`torch_tpu`, native `torch.device("tpu")` PrivateUse1 backend for PyTorch >= 2.11 / Colab TPUs)
+- PyTorch/XLA (`torch_xla`, legacy `torch.device("xla")` backend with GSPMD/FSDPv2 for PyTorch 2.4–2.9)
 
-All `torch_xla` imports are deferred until `initialize()` is called so non-XLA
-deployments have zero runtime overhead and do not require `torch_xla` to be
-installed.
+All backend imports are deferred until `initialize()` (or explicit availability checks) so non-TPU/XLA
+deployments have zero runtime overhead and do not require `torch_tpu` or `torch_xla` to be installed.
 """
 
 from __future__ import annotations
 
 import gc
+import importlib.util
 import inspect
 import logging
 import os
+import sys
 import tempfile
 import time
 from dataclasses import dataclass
@@ -26,6 +28,7 @@ _XLA_OOM_MARKERS = (
     "out of memory",
     "hbm",
     "failed to allocate",
+    "insufficient memory",
 )
 
 # Empirical usable HBM ratios in SPMD mode by TPU generation when not explicitly overridden.
@@ -34,8 +37,8 @@ _XLA_OOM_MARKERS = (
 _DEFAULT_SPMD_MEMORY_FRACTION_LEGACY_TPU = 1.0 / 3.0
 _DEFAULT_SPMD_MEMORY_FRACTION_MODERN_TPU = 0.85
 
-# Short TTL for XLA/tpu-info memory queries to avoid repeated gRPC calls and
-# mid-sampling batch-size flips that cause unnecessary HLO recompilations.
+# Short TTL for TPU/XLA memory queries to avoid repeated gRPC/runtime calls and
+# mid-sampling batch-size flips that cause unnecessary recompilations.
 _MEMORY_CACHE_TTL_SEC = 1.0
 
 # Minimum channel/feature dimension to shard in Megatron-style Tensor Parallelism.
@@ -63,6 +66,7 @@ _TP_ROW_PARALLEL_SUFFIXES = (
 @dataclass
 class XLAState:
     initialized: bool = False
+    backend: str = "none"  # "torch_tpu" | "torch_xla" | "none"
     spmd: bool = False
     spmd_mode: str = "auto"
     dp_size: int = 1
@@ -70,7 +74,11 @@ class XLAState:
     eager: bool = False
     eager_compile: bool = False
     compile_model: bool = False
+    tpu_eager_mode: str = "strict"
     device_type: str = "UNKNOWN"
+    device_name: str = ""
+    device_index: int = 0
+    hbm_bytes_per_device: Optional[int] = None
     num_devices: int = 1
     cache_dir: Optional[str] = None
     spmd_memory_fraction: Optional[float] = None
@@ -100,6 +108,18 @@ def is_initialized() -> bool:
     return _state.initialized
 
 
+def get_backend() -> str:
+    return _state.backend
+
+
+def is_torch_tpu() -> bool:
+    return _state.initialized and _state.backend == "torch_tpu"
+
+
+def is_torch_xla() -> bool:
+    return _state.initialized and _state.backend == "torch_xla"
+
+
 def is_spmd_enabled() -> bool:
     return _state.initialized and _state.spmd
 
@@ -123,6 +143,48 @@ def get_device_type() -> str:
 def invalidate_memory_cache() -> None:
     _state._cached_memory_info = None
     _state._cached_memory_time = 0.0
+
+
+def is_torchtpu_available() -> bool:
+    """Return True if native TorchTPU (`torch_tpu`) is registered and available.
+
+    Uses the stable `torch.accelerator` API; calling `torch.tpu.is_available()`
+    directly raises RuntimeError in PyTorch 2.11+ as internal-only.
+    """
+    accel = getattr(torch, "accelerator", None)
+    if accel is None:
+        return False
+
+    def _accel_type() -> Optional[str]:
+        try:
+            if not accel.is_available():
+                return None
+            cur = accel.current_accelerator()
+            return getattr(cur, "type", None)
+        except Exception:
+            return None
+
+    active_type = _accel_type()
+    if active_type == "tpu":
+        return True
+    if active_type is not None:
+        return False
+
+    # Fallback when backend autoloading was disabled via TORCH_DEVICE_BACKEND_AUTOLOAD=0.
+    try:
+        import torch_tpu  # noqa: F401
+    except ImportError:
+        return False
+    return _accel_type() == "tpu"
+
+
+def _can_import_torch_xla() -> bool:
+    if "torch_xla" in sys.modules:
+        return sys.modules["torch_xla"] is not None
+    try:
+        return importlib.util.find_spec("torch_xla") is not None
+    except (ImportError, ValueError):
+        return False
 
 
 def _resolve_cache_dir(cache_dir: Optional[str]) -> Optional[str]:
@@ -240,20 +302,139 @@ def _get_runtime_device_count(xr_mod: Any, xm_mod: Any) -> int:
     return 1
 
 
-def initialize(
-    spmd: bool = False,
-    spmd_mode: str = "auto",
-    eager: bool = False,
-    eager_compile: bool = False,
-    compile_model: bool = False,
-    cache_dir: Optional[str] = None,
-    spmd_memory_fraction: Optional[float] = None,
-    memory_limit_gb: Optional[float] = None,
-) -> XLAState:
-    """Initialize PyTorch/XLA runtime, persistent HLO cache, SPMD mesh, and eager/compile mode."""
-    if _state.initialized:
-        return _state
+def _try_import_tpu_info() -> tuple[Any, Any]:
+    try:
+        from tpu_info import device as tpu_dev
+        from tpu_info import metrics as tpu_metrics
 
+        return tpu_dev, tpu_metrics
+    except ImportError:
+        return None, None
+
+
+def _initialize_torch_tpu(
+    *,
+    spmd: bool,
+    compile_model: bool,
+    eager_compile: bool,
+    cache_dir: Optional[str],
+    memory_limit_bytes: Optional[int],
+    tpu_eager_mode: str,
+) -> XLAState:
+    if not is_torchtpu_available():
+        raise ImportError(
+            "TorchTPU (`torch_tpu`) backend was requested but no TPU accelerator is available. "
+            "Install `torch_tpu` on a Cloud TPU / Colab TPU runtime, or pass --xla-backend torch_xla "
+            "if using legacy PyTorch/XLA."
+        )
+
+    accel = torch.accelerator
+    try:
+        num_devices = max(1, int(accel.device_count()))
+    except Exception:
+        num_devices = 1
+
+    try:
+        device_index = int(accel.current_device_index())
+    except Exception:
+        device_index = 0
+
+    hw_name = "TPU"
+    hbm_bytes_per_device: Optional[int] = None
+    tpu_ns = getattr(torch, "tpu", None)
+    get_props = getattr(tpu_ns, "get_device_properties", None) if tpu_ns is not None else None
+    if callable(get_props):
+        try:
+            props = get_props()
+            prop_name = getattr(props, "name", None)
+            if prop_name:
+                hw_name = str(prop_name)
+            hbm_val = getattr(props, "hbm_bytes_per_device", None)
+            if hbm_val is not None and int(hbm_val) > 0:
+                hbm_bytes_per_device = int(hbm_val)
+        except Exception as exc:
+            logging.debug("torch.tpu.get_device_properties() unavailable: %s", exc)
+
+    if os.environ.get("TORCH_TPU_LAUNCH_BLOCKING", "").lower() in ("1", "true"):
+        effective_eager_mode = "debug"
+    elif os.environ.get("TORCH_TPU_DEFER_AND_FUSE", "").lower() in ("1", "true"):
+        effective_eager_mode = "defer_and_fuse"
+    else:
+        effective_eager_mode = (tpu_eager_mode or "strict").lower()
+        if effective_eager_mode == "defer_and_fuse":
+            logging.info(
+                "Requested TorchTPU defer_and_fuse mode after torch import; set TORCH_TPU_DEFER_AND_FUSE=1 "
+                "before importing torch (main.py sets this automatically)."
+            )
+        elif effective_eager_mode == "debug":
+            logging.info(
+                "Requested TorchTPU debug mode after torch import; set TORCH_TPU_LAUNCH_BLOCKING=1 "
+                "before importing torch (main.py sets this automatically)."
+            )
+
+    if spmd:
+        logging.warning(
+            "TorchTPU uses native PyTorch single-device-per-process execution rather than legacy "
+            "torch_xla SPMD; continuing on tpu:%d (for multi-chip TorchTPU use torchrun with tpu_dist).",
+            device_index,
+        )
+
+    resolved_cache_dir = os.environ.get("TORCH_TPU_TIER3_COMPILATION_CACHE_ROOT")
+    if resolved_cache_dir:
+        logging.info("Using TorchTPU Tier-3 compilation cache at: %s", resolved_cache_dir)
+    elif cache_dir is not None and cache_dir.strip().lower() not in ("", "none", "false", "0", "off"):
+        logging.debug(
+            "TorchTPU reads TORCH_TPU_TIER3_COMPILATION_CACHE_ROOT before `import torch`; "
+            "cache_dir=%s was not set prior to import.",
+            cache_dir,
+        )
+
+    tpu_info_device, tpu_info_metrics = _try_import_tpu_info()
+    use_compile = bool(compile_model or eager_compile)
+
+    _state.backend = "torch_tpu"
+    _state.spmd = False
+    _state.spmd_mode = "auto"
+    _state.dp_size = 1
+    _state.tp_size = 1
+    _state.eager = True
+    _state.eager_compile = bool(eager_compile)
+    _state.compile_model = use_compile
+    _state.tpu_eager_mode = effective_eager_mode
+    _state.device_type = "TPU"
+    _state.device_name = hw_name
+    _state.device_index = device_index
+    _state.hbm_bytes_per_device = hbm_bytes_per_device
+    _state.num_devices = num_devices
+    _state.cache_dir = resolved_cache_dir
+    _state.spmd_memory_fraction = None
+    _state.memory_limit_bytes = memory_limit_bytes
+    _state.tpu_info_device = tpu_info_device
+    _state.tpu_info_metrics = tpu_info_metrics
+    _state.initialized = True
+
+    logging.info(
+        "Using TorchTPU backend (%s, device=tpu:%d, eager_mode=%s, compile_model=%s, host_tpu_count=%d)",
+        hw_name,
+        device_index,
+        effective_eager_mode,
+        use_compile,
+        num_devices,
+    )
+    return _state
+
+
+def _initialize_torch_xla(
+    *,
+    spmd: bool,
+    spmd_mode: str,
+    eager: bool,
+    eager_compile: bool,
+    compile_model: bool,
+    cache_dir: Optional[str],
+    spmd_memory_fraction: Optional[float],
+    memory_limit_bytes: Optional[int],
+) -> XLAState:
     _configure_compiler_env()
 
     try:
@@ -262,8 +443,9 @@ def initialize(
         from torch_xla import runtime as xr
     except ImportError as exc:
         raise ImportError(
-            "PyTorch/XLA (`torch_xla`) is required when running with --xla or --xla-spmd. "
-            "See README.md for installation instructions."
+            "PyTorch/XLA (`torch_xla`) is not installed. On PyTorch >= 2.11 / Google Colab TPUs, "
+            "use TorchTPU (`pip install torch_tpu`) with `--xla` / `--tpu` (--xla-backend auto), "
+            "or install legacy `torch_xla` for PyTorch <= 2.9."
         ) from exc
 
     resolved_cache_dir = _init_persistent_cache(xr, _resolve_cache_dir(cache_dir))
@@ -302,20 +484,15 @@ def initialize(
             tp_size,
         )
 
-        try:
-            from tpu_info import device as tpu_dev
-            from tpu_info import metrics as tpu_metrics
-
-            tpu_info_device = tpu_dev
-            tpu_info_metrics = tpu_metrics
-        except ImportError:
+        tpu_info_device, tpu_info_metrics = _try_import_tpu_info()
+        if tpu_info_device is None:
             logging.warning(
                 "Optional package `tpu-info` is not installed. SPMD TPU memory tracking will use "
                 "fallback estimates. Install it with `pip install tpu-info` for accurate TPU HBM reporting."
             )
     else:
         num_devices = _get_runtime_device_count(xr, xm)
-        logging.info("Using XLA (%d device(s) visible)", num_devices)
+        logging.info("Using PyTorch/XLA (%d device(s) visible)", num_devices)
 
     use_eager = bool(eager or eager_compile)
     use_compile = bool(compile_model or eager_compile)
@@ -333,15 +510,7 @@ def initialize(
             use_eager = False
             eager_compile = False
 
-    if spmd_memory_fraction is not None and not (0.0 < spmd_memory_fraction <= 1.0):
-        raise ValueError(f"--xla-spmd-memory-fraction must be in (0, 1], got {spmd_memory_fraction}")
-
-    memory_limit_bytes: Optional[int] = None
-    if memory_limit_gb is not None:
-        if memory_limit_gb <= 0:
-            raise ValueError(f"--xla-memory-limit must be positive, got {memory_limit_gb}")
-        memory_limit_bytes = int(memory_limit_gb * (1024 ** 3))
-
+    _state.backend = "torch_xla"
     _state.xla_mod = xla
     _state.xm_mod = xm
     _state.xr_mod = xr
@@ -366,10 +535,98 @@ def initialize(
     return _state
 
 
+def initialize(
+    spmd: bool = False,
+    spmd_mode: str = "auto",
+    eager: bool = False,
+    eager_compile: bool = False,
+    compile_model: bool = False,
+    cache_dir: Optional[str] = None,
+    spmd_memory_fraction: Optional[float] = None,
+    memory_limit_gb: Optional[float] = None,
+    backend: str = "auto",
+    tpu_eager_mode: str = "strict",
+) -> XLAState:
+    """Initialize TPU/XLA runtime (TorchTPU or PyTorch/XLA), caching, SPMD mesh, and compile mode."""
+    if _state.initialized:
+        return _state
+
+    if spmd_memory_fraction is not None and not (0.0 < spmd_memory_fraction <= 1.0):
+        raise ValueError(f"--xla-spmd-memory-fraction must be in (0, 1], got {spmd_memory_fraction}")
+
+    memory_limit_bytes: Optional[int] = None
+    if memory_limit_gb is not None:
+        if memory_limit_gb <= 0:
+            raise ValueError(f"--xla-memory-limit must be positive, got {memory_limit_gb}")
+        memory_limit_bytes = int(memory_limit_gb * (1024 ** 3))
+
+    chosen_backend = (backend or "auto").lower()
+    if chosen_backend not in ("auto", "torch_tpu", "torch_xla"):
+        raise ValueError(f"--xla-backend must be 'auto', 'torch_tpu', or 'torch_xla', got {backend!r}")
+
+    if chosen_backend == "auto":
+        if spmd and _can_import_torch_xla():
+            chosen_backend = "torch_xla"
+        elif is_torchtpu_available():
+            chosen_backend = "torch_tpu"
+        elif _can_import_torch_xla():
+            chosen_backend = "torch_xla"
+        else:
+            raise ImportError(
+                "No TPU/XLA backend is available. Install TorchTPU (`pip install torch_tpu`, "
+                "recommended for PyTorch >= 2.11 and Google Colab TPUs) or legacy PyTorch/XLA "
+                "(`torch_xla`, for PyTorch <= 2.9)."
+            )
+
+    if chosen_backend == "torch_tpu":
+        return _initialize_torch_tpu(
+            spmd=spmd,
+            compile_model=compile_model,
+            eager_compile=eager_compile,
+            cache_dir=cache_dir,
+            memory_limit_bytes=memory_limit_bytes,
+            tpu_eager_mode=tpu_eager_mode,
+        )
+
+    return _initialize_torch_xla(
+        spmd=spmd,
+        spmd_mode=spmd_mode,
+        eager=eager,
+        eager_compile=eager_compile,
+        compile_model=compile_model,
+        cache_dir=cache_dir,
+        spmd_memory_fraction=spmd_memory_fraction,
+        memory_limit_bytes=memory_limit_bytes,
+    )
+
+
+def _make_tpu_device(index: int) -> Any:
+    try:
+        return torch.device("tpu", index)
+    except RuntimeError:
+        accel = getattr(torch, "accelerator", None)
+        if accel is not None:
+            cur = accel.current_accelerator()
+            if cur is not None:
+                return cur
+        raise
+
+
 def get_device(index: Optional[int] = None) -> torch.device:
-    """Return the active XLA `torch.device` (compatible across PyTorch/XLA 2.4–2.9+)."""
+    """Return the active TPU/XLA `torch.device`."""
     if not _state.initialized:
-        raise RuntimeError("XLA runtime has not been initialized.")
+        raise RuntimeError("TPU/XLA runtime has not been initialized.")
+
+    if _state.backend == "torch_tpu":
+        # TorchTPU binds one TPU chip per process; changing the device index within a process
+        # is unsupported (torch_tpu#4164), so always target the process-bound device index.
+        if index is not None and index != _state.device_index:
+            logging.debug(
+                "TorchTPU process is bound to tpu:%d; ignoring requested device index %d.",
+                _state.device_index,
+                index,
+            )
+        return _make_tpu_device(_state.device_index)
 
     device_fn = getattr(_state.xla_mod, "device", None)
     if callable(device_fn):
@@ -385,12 +642,27 @@ def get_device(index: Optional[int] = None) -> torch.device:
     return _state.xm_mod.xla_device()
 
 
+def set_device(device: Any) -> None:
+    """Best-effort device switch for TPU/XLA devices without crashing single-chip TorchTPU."""
+    if not _state.initialized or _state.backend != "torch_tpu":
+        return
+    idx = getattr(device, "index", None)
+    if idx is None or idx == _state.device_index:
+        return
+    set_idx = getattr(getattr(torch, "accelerator", None), "set_device_index", None)
+    if callable(set_idx):
+        try:
+            set_idx(idx)
+        except (ValueError, RuntimeError) as exc:
+            logging.debug("TorchTPU cannot switch active device index to %s: %s", idx, exc)
+
+
 def get_all_devices() -> list[torch.device]:
-    """Return all addressable XLA devices (single virtual device in SPMD mode)."""
+    """Return addressable TPU/XLA devices (single process-bound device on TorchTPU or XLA SPMD)."""
     if not _state.initialized:
         return []
 
-    if _state.spmd:
+    if _state.backend == "torch_tpu" or _state.spmd:
         return [get_device()]
 
     supported_fn = getattr(_state.xm_mod, "get_xla_supported_devices", None)
@@ -419,6 +691,14 @@ def get_device_name(device: Any = None) -> str:
         return str(device) if device is not None else "xla"
 
     dev_str = str(device) if device is not None else str(get_device())
+    if _state.backend == "torch_tpu":
+        details = [_state.device_name or "TPU", "TorchTPU"]
+        if _state.compile_model:
+            details.append("compiled")
+        else:
+            details.append(_state.tpu_eager_mode)
+        return f"{dev_str} ({', '.join(details)})"
+
     details = [_state.device_type]
     if _state.spmd:
         details.append(f"SPMD {_state.dp_size}x{_state.tp_size}")
@@ -440,6 +720,63 @@ def _infer_spmd_memory_fraction(chip_type: Any) -> float:
     return _DEFAULT_SPMD_MEMORY_FRACTION_MODERN_TPU
 
 
+def _query_torchtpu_memory_info(dev: Any) -> Optional[tuple[int, int]]:
+    accel = getattr(torch, "accelerator", None)
+    dev_idx = getattr(dev, "index", None)
+    if dev_idx is None:
+        dev_idx = _state.device_index
+
+    if accel is not None:
+        get_mem = getattr(accel, "get_memory_info", None)
+        if not callable(get_mem):
+            mem_ns = getattr(accel, "memory", None)
+            get_mem = getattr(mem_ns, "get_memory_info", None) if mem_ns is not None else None
+        if callable(get_mem):
+            try:
+                try:
+                    free_b, total_b = get_mem(dev_idx)
+                except TypeError:
+                    free_b, total_b = get_mem()
+                mem_total = int(total_b)
+                if mem_total > 0:
+                    mem_used = max(0, min(mem_total - int(free_b), mem_total))
+                    return (mem_used, mem_total)
+            except Exception as exc:
+                logging.debug("torch.accelerator.get_memory_info failed: %s", exc)
+
+        if _state.hbm_bytes_per_device:
+            mem_stats_fn = getattr(accel, "memory_stats", None)
+            if not callable(mem_stats_fn):
+                mem_ns = getattr(accel, "memory", None)
+                mem_stats_fn = getattr(mem_ns, "memory_stats", None) if mem_ns is not None else None
+            if callable(mem_stats_fn):
+                try:
+                    try:
+                        stats = mem_stats_fn(dev_idx)
+                    except TypeError:
+                        stats = mem_stats_fn()
+                    if isinstance(stats, dict):
+                        used_b = int(
+                            stats.get("reserved_bytes.all.current")
+                            or stats.get("allocated_bytes.all.current")
+                            or stats.get("active_bytes.all.current")
+                            or 0
+                        )
+                        mem_total = _state.hbm_bytes_per_device
+                        return (max(0, min(used_b, mem_total)), mem_total)
+                except Exception as exc:
+                    logging.debug("torch.accelerator.memory_stats failed: %s", exc)
+
+    tpu_info_res = _query_tpu_info_memory_info(aggregate_spmd=False, device_index=dev_idx)
+    if tpu_info_res is not None:
+        return tpu_info_res
+
+    if _state.hbm_bytes_per_device:
+        return (0, _state.hbm_bytes_per_device)
+
+    return None
+
+
 def _query_xm_memory_info(dev: Any) -> Optional[tuple[int, int]]:
     get_mem = getattr(_state.xm_mod, "get_memory_info", None)
     if not callable(get_mem):
@@ -457,14 +794,24 @@ def _query_xm_memory_info(dev: Any) -> Optional[tuple[int, int]]:
     return None
 
 
-def _query_spmd_tpu_memory_info() -> Optional[tuple[int, int]]:
+def _query_tpu_info_memory_info(*, aggregate_spmd: bool = True, device_index: int = 0) -> Optional[tuple[int, int]]:
     if _state.tpu_info_device is None or _state.tpu_info_metrics is None:
         return None
     try:
         chip_type, count = _state.tpu_info_device.get_local_chips()
         if not chip_type or not count:
             return None
-        device_usage = _state.tpu_info_metrics.get_chip_usage(chip_type)
+        device_usage = list(_state.tpu_info_metrics.get_chip_usage(chip_type))
+        if not device_usage:
+            return None
+        if not aggregate_spmd:
+            chip = device_usage[device_index] if 0 <= device_index < len(device_usage) else device_usage[0]
+            mem_total = int(chip.total_memory)
+            if mem_total <= 0:
+                return None
+            mem_used = max(0, min(int(chip.memory_usage), mem_total))
+            return (mem_used, mem_total)
+
         mem_used = 0
         mem_total = 0
         for chip in device_usage:
@@ -501,7 +848,7 @@ def _query_cuda_fallback_memory_info() -> Optional[tuple[int, int]]:
 
 
 def get_memory_info(dev: Any = None, *, bypass_cache: bool = False) -> tuple[int, int]:
-    """Return `(mem_used_bytes, mem_total_bytes)` for an XLA device with short TTL caching."""
+    """Return `(mem_used_bytes, mem_total_bytes)` for a TPU/XLA device with short TTL caching."""
     if not _state.initialized:
         vm = psutil.virtual_memory()
         return (int(vm.used), int(vm.total))
@@ -519,8 +866,10 @@ def get_memory_info(dev: Any = None, *, bypass_cache: bool = False) -> tuple[int
 
     result: Optional[tuple[int, int]] = None
 
-    if _state.spmd:
-        result = _query_spmd_tpu_memory_info()
+    if _state.backend == "torch_tpu":
+        result = _query_torchtpu_memory_info(dev)
+    elif _state.spmd:
+        result = _query_tpu_info_memory_info(aggregate_spmd=True)
         if result is None:
             result = _query_xm_memory_info(dev)
         if result is None:
@@ -540,7 +889,7 @@ def get_memory_info(dev: Any = None, *, bypass_cache: bool = False) -> tuple[int
         if not _state._warned_memory_fallback:
             _state._warned_memory_fallback = True
             logging.warning(
-                "Could not query XLA device memory directly; falling back to host RAM stats. "
+                "Could not query TPU/XLA device memory directly; falling back to host RAM stats. "
                 "You can set --xla-memory-limit <GB> to specify device memory explicitly."
             )
         vm = psutil.virtual_memory()
@@ -552,8 +901,15 @@ def get_memory_info(dev: Any = None, *, bypass_cache: bool = False) -> tuple[int
 
 
 def sync(wait: bool = False) -> None:
-    """Flush XLA lazy graph execution; optionally wait for device ops to complete."""
+    """Flush lazy graph execution (PyTorch/XLA) or wait for device ops (TorchTPU & PyTorch/XLA)."""
     if not _state.initialized:
+        return
+
+    if _state.backend == "torch_tpu":
+        if wait:
+            sync_fn = getattr(getattr(torch, "accelerator", None), "synchronize", None)
+            if callable(sync_fn):
+                sync_fn()
         return
 
     sync_fn = getattr(_state.xla_mod, "sync", None)
@@ -579,26 +935,38 @@ def sync(wait: bool = False) -> None:
 
 
 def step_sync() -> None:
-    """Step-boundary sync for diffusion sampling loops."""
+    """Step-boundary sync for diffusion sampling loops.
+
+    No-op on TorchTPU (async eager / compiled PjRt dispatch does not need per-step barriers)
+    and on PyTorch/XLA pure eager mode.
+    """
     if not _state.initialized:
         return
-    # Pure eager mode dispatches ops immediately; only sync in lazy or compiled modes.
+    if _state.backend == "torch_tpu":
+        return
     if _state.eager and not _state.compile_model:
         return
     sync(wait=False)
 
 
 def soft_empty_cache() -> None:
-    """Synchronize pending XLA work, drop dead device buffers, and refresh memory cache."""
+    """Synchronize pending TPU/XLA work, release unused buffers, and refresh memory cache."""
     if not _state.initialized:
         return
     invalidate_memory_cache()
     sync(wait=True)
+    if _state.backend == "torch_tpu":
+        empty_cache = getattr(getattr(torch, "accelerator", None), "empty_cache", None)
+        if callable(empty_cache):
+            try:
+                empty_cache()
+            except Exception as exc:
+                logging.debug("torch.accelerator.empty_cache() failed: %s", exc)
     gc.collect()
 
 
 def is_xla_oom(exc: BaseException) -> bool:
-    if not isinstance(exc, RuntimeError):
+    if not isinstance(exc, (RuntimeError, MemoryError)):
         return False
     msg = str(exc).lower()
     return any(marker in msg for marker in _XLA_OOM_MARKERS)
@@ -608,6 +976,11 @@ def debug_memory_summary() -> str:
     if not _state.initialized:
         return ""
     used, total = get_memory_info(bypass_cache=True)
+    if _state.backend == "torch_tpu":
+        return (
+            f"TorchTPU ({_state.device_name or 'TPU'}, eager={_state.tpu_eager_mode}, compile={_state.compile_model}): "
+            f"used={used / (1024 ** 2):.1f} MB / total={total / (1024 ** 2):.1f} MB"
+        )
     return (
         f"XLA ({_state.device_type}, spmd={_state.spmd}, mesh={_state.dp_size}x{_state.tp_size}): "
         f"used={used / (1024 ** 2):.1f} MB / total={total / (1024 ** 2):.1f} MB"
@@ -730,7 +1103,7 @@ def maybe_wrap_spmd(model_patcher: Any) -> bool:
 
 
 def maybe_compile_model(model_patcher: Any) -> bool:
-    """Compile diffusion_model once for XLA when --xla-compile-model or --xla-eager-compile is set."""
+    """Compile diffusion_model once when --xla-compile-model or --xla-eager-compile is set."""
     if not is_compile_model_enabled():
         return False
 
@@ -739,26 +1112,30 @@ def maybe_compile_model(model_patcher: Any) -> bool:
     if diffusion_model is None or getattr(diffusion_model, "_comfy_xla_compiled", False):
         return False
 
-    compile_fn = getattr(_state.xla_mod, "compile", None)
-    if not callable(compile_fn):
-        experimental = getattr(_state.xla_mod, "experimental", None)
-        compile_fn = getattr(experimental, "compile", None) if experimental is not None else None
-
     try:
-        if callable(compile_fn):
-            compiled = compile_fn(diffusion_model)
+        if _state.backend == "torch_tpu":
+            compiled = torch.compile(diffusion_model, backend="tpu", dynamic=False)
+            backend_label = "TorchTPU (backend='tpu')"
         else:
-            compiled = torch.compile(diffusion_model, backend="openxla")
+            compile_fn = getattr(_state.xla_mod, "compile", None)
+            if not callable(compile_fn):
+                experimental = getattr(_state.xla_mod, "experimental", None)
+                compile_fn = getattr(experimental, "compile", None) if experimental is not None else None
+            if callable(compile_fn):
+                compiled = compile_fn(diffusion_model)
+            else:
+                compiled = torch.compile(diffusion_model, backend="openxla")
+            backend_label = "XLA"
         try:
             setattr(compiled, "_comfy_xla_compiled", True)
         except Exception:
             pass
         base_model.diffusion_model = compiled
-        logging.info("Compiled %s for XLA execution.", diffusion_model.__class__.__name__)
+        logging.info("Compiled %s for %s execution.", diffusion_model.__class__.__name__, backend_label)
         return True
     except Exception as exc:
         logging.warning(
-            "Could not compile %s for XLA (%s); continuing uncompiled.",
+            "Could not compile %s for TPU/XLA (%s); continuing uncompiled.",
             diffusion_model.__class__.__name__,
             exc,
         )
@@ -766,7 +1143,7 @@ def maybe_compile_model(model_patcher: Any) -> bool:
 
 
 def prepare_model_for_sampling(model_patcher: Any) -> None:
-    """Prepare a ModelPatcher for XLA sampling (SPMD TP/FSDPv2 sharding + optional compilation)."""
+    """Prepare a ModelPatcher for TPU/XLA sampling (SPMD sharding + optional compilation)."""
     if not _state.initialized:
         return
     maybe_wrap_spmd(model_patcher)

@@ -80,8 +80,13 @@ def default_noise_sampler(x, seed=None):
         if x.device == torch.device("cpu"):
             seed += 1
 
-        generator = torch.Generator(device=x.device)
-        generator.manual_seed(seed)
+        try:
+            generator = torch.Generator(device=x.device)
+            generator.manual_seed(seed)
+        except RuntimeError:
+            generator = torch.Generator(device="cpu")
+            generator.manual_seed(seed)
+            return lambda sigma, sigma_next: torch.randn(x.size(), dtype=x.dtype, layout=x.layout, device="cpu", generator=generator).to(device=x.device)
     else:
         generator = None
 

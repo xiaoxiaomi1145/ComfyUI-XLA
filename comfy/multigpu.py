@@ -266,6 +266,8 @@ def synchronize_device(device: torch.device) -> None:
         torch.npu.synchronize(device)
     elif comfy.model_management.is_device_xla(device):
         comfy.xla.step_sync()
+    elif comfy.model_management.is_device_tpu(device):
+        comfy.xla.sync(wait=True)
 
 
 def compute_spatial_tiles(length: int, num_tiles: int, overlap: int = 8, align: int = 8) -> list[tuple[int, int]]:

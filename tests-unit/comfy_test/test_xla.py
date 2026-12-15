@@ -699,3 +699,355 @@ def test_single_image_spatial_parallel_tiles_and_multigpu_execution(monkeypatch)
     assert torch.allclose(outputs_split[0], x_in * 2.0 + 1.0, atol=1e-5)
     assert torch.allclose(outputs_split[1], x_in * 2.0 + 1.0, atol=1e-5)
 
+
+class FakeTPUDevice:
+    def __init__(self, index=0):
+        self.type = "tpu"
+        self.index = index
+
+    def __str__(self):
+        return f"tpu:{self.index}"
+
+    def __repr__(self):
+        return f"device(type='tpu', index={self.index})"
+
+    def __eq__(self, other):
+        return isinstance(other, FakeTPUDevice) and self.index == other.index
+
+    def __hash__(self):
+        return hash(("tpu", self.index))
+
+
+def _install_fake_torchtpu(
+    monkeypatch,
+    *,
+    num_devices=1,
+    device_index=0,
+    hw_name="TPU v5e",
+    hbm_bytes=16 * 1024**3,
+    free_bytes=14 * 1024**3,
+    mem_info_raises=False,
+    mem_stats=None,
+    block_torch_xla=True,
+):
+    if block_torch_xla:
+        monkeypatch.setitem(sys.modules, "torch_xla", None)
+        monkeypatch.setitem(sys.modules, "torch_xla.core", None)
+        monkeypatch.setitem(sys.modules, "torch_xla.core.xla_model", None)
+        monkeypatch.setitem(sys.modules, "torch_xla.runtime", None)
+    monkeypatch.setitem(sys.modules, "tpu_info", None)
+    monkeypatch.setitem(sys.modules, "tpu_info.device", None)
+    monkeypatch.setitem(sys.modules, "tpu_info.metrics", None)
+
+    calls = {
+        "sync": 0,
+        "empty_cache": 0,
+        "get_memory_info": 0,
+        "set_device_index": [],
+    }
+
+    def _get_memory_info(dev_idx=None, /):
+        calls["get_memory_info"] += 1
+        if mem_info_raises:
+            raise RuntimeError("get_memory_info unavailable")
+        return (free_bytes, hbm_bytes)
+
+    def _memory_stats(dev_idx=None, /):
+        if callable(mem_stats):
+            return mem_stats(dev_idx)
+        return mem_stats if mem_stats is not None else {"reserved_bytes.all.current": hbm_bytes - free_bytes}
+
+    def _synchronize(device=None, /):
+        calls["sync"] += 1
+
+    def _empty_cache():
+        calls["empty_cache"] += 1
+
+    def _set_device_index(idx, /):
+        calls["set_device_index"].append(idx)
+        if idx != device_index:
+            raise ValueError(
+                f"Cannot set TPU device to index {idx}, current process is bound to device index {device_index}."
+            )
+
+    fake_accel = types.SimpleNamespace(
+        is_available=lambda: True,
+        current_accelerator=lambda: FakeTPUDevice(device_index),
+        device_count=lambda: num_devices,
+        current_device_index=lambda: device_index,
+        set_device_index=_set_device_index,
+        get_memory_info=_get_memory_info,
+        memory_stats=_memory_stats,
+        synchronize=_synchronize,
+        empty_cache=_empty_cache,
+    )
+    monkeypatch.setattr(torch, "accelerator", fake_accel, raising=False)
+
+    # Guard against calling TorchTPU internal-only torch.tpu.* helpers directly (PyTorch 2.11+).
+    def _forbidden_internal(*args, **kwargs):
+        raise RuntimeError("Internal to TorchTPU; use torch.accelerator.* instead.")
+
+    fake_tpu_ns = types.SimpleNamespace(
+        get_device_properties=lambda: types.SimpleNamespace(
+            name=hw_name,
+            hbm_bytes_per_device=hbm_bytes,
+        ),
+        is_available=_forbidden_internal,
+        device_count=_forbidden_internal,
+        synchronize=_forbidden_internal,
+        set_device=_forbidden_internal,
+    )
+    monkeypatch.setattr(torch, "tpu", fake_tpu_ns, raising=False)
+    return calls
+
+
+def test_cli_args_tpu_alias_and_backend_flags():
+    parsed = cli_args.parser.parse_args([
+        "--tpu",
+        "--xla-backend", "torch_tpu",
+        "--tpu-eager-mode", "defer_and_fuse",
+        "--xla-compile-model",
+        "--xla-cache-dir", "/tmp/tpu_cache",
+    ])
+    assert parsed.xla is True
+    assert parsed.xla_spmd is False
+    assert parsed.xla_backend == "torch_tpu"
+    assert parsed.tpu_eager_mode == "defer_and_fuse"
+    assert parsed.xla_compile_model is True
+    assert parsed.xla_cache_dir == "/tmp/tpu_cache"
+
+    # --tpu and --xla-spmd remain mutually exclusive
+    with pytest.raises(SystemExit):
+        cli_args.parser.parse_args(["--tpu", "--xla-spmd"])
+
+
+def test_torchtpu_auto_selected_without_torch_xla(monkeypatch):
+    calls = _install_fake_torchtpu(monkeypatch, num_devices=4, device_index=0, hw_name="TPU v5e")
+    monkeypatch.setenv("TORCH_TPU_DEFER_AND_FUSE", "1")
+    monkeypatch.setenv("TORCH_TPU_TIER3_COMPILATION_CACHE_ROOT", "/tmp/tpu_tier3_cache")
+
+    assert comfy_xla.is_torchtpu_available() is True
+    state = comfy_xla.initialize(cache_dir="/tmp/tpu_tier3_cache", compile_model=True)
+    assert state.initialized is True
+    assert comfy_xla.get_backend() == "torch_tpu"
+    assert comfy_xla.is_torch_tpu() is True
+    assert comfy_xla.is_torch_xla() is False
+    assert state.tpu_eager_mode == "defer_and_fuse"
+    assert state.cache_dir == "/tmp/tpu_tier3_cache"
+
+    # Single-device-per-process semantics (torch_tpu#4164): always returns bound tpu:0
+    assert comfy_xla.get_device() == FakeTPUDevice(0)
+    assert comfy_xla.get_device(3) == FakeTPUDevice(0)
+    assert comfy_xla.get_all_devices() == [FakeTPUDevice(0)]
+    assert "TPU v5e" in comfy_xla.get_device_name(FakeTPUDevice(0))
+    assert "TorchTPU" in comfy_xla.get_device_name(FakeTPUDevice(0))
+
+    # step_sync and sync(wait=False) are non-blocking no-ops on TorchTPU
+    comfy_xla.step_sync()
+    comfy_xla.sync(wait=False)
+    assert calls["sync"] == 0
+
+    # sync(wait=True) calls torch.accelerator.synchronize()
+    comfy_xla.sync(wait=True)
+    assert calls["sync"] == 1
+
+    # Memory queries use positional-only torch.accelerator.get_memory_info with TTL caching
+    used, total = comfy_xla.get_memory_info()
+    used2, total2 = comfy_xla.get_memory_info()
+    assert (used, total) == (2 * 1024**3, 16 * 1024**3)
+    assert (used2, total2) == (used, total)
+    assert calls["get_memory_info"] == 1
+
+    # soft_empty_cache synchronizes, empties accelerator cache, and invalidates memory cache
+    comfy_xla.soft_empty_cache()
+    assert calls["sync"] == 2
+    assert calls["empty_cache"] == 1
+    comfy_xla.get_memory_info()
+    assert calls["get_memory_info"] == 2
+
+    # torch.compile uses backend="tpu" and dynamic=False on TorchTPU
+    compile_calls = []
+
+    def fake_compile(mod, **kwargs):
+        compile_calls.append((mod, kwargs))
+        return mod
+
+    monkeypatch.setattr(torch, "compile", fake_compile)
+    mod = torch.nn.Linear(4, 4)
+    patcher = types.SimpleNamespace(model=types.SimpleNamespace(diffusion_model=mod))
+    comfy_xla.prepare_model_for_sampling(patcher)
+    assert compile_calls == [(mod, {"backend": "tpu", "dynamic": False})]
+
+    # Passing spmd=True on TorchTPU degrades gracefully without crashing when torch_xla is absent
+    comfy_xla.reset_state()
+    state_spmd = comfy_xla.initialize(spmd=True)
+    assert state_spmd.backend == "torch_tpu"
+    assert state_spmd.spmd is False
+
+
+def test_torchtpu_memory_fallbacks_and_model_management_integration(monkeypatch):
+    import latent_preview
+
+    calls = _install_fake_torchtpu(
+        monkeypatch,
+        num_devices=1,
+        hw_name="TPU v5e",
+        hbm_bytes=16 * 1024**3,
+        free_bytes=12 * 1024**3,
+        mem_info_raises=True,
+        mem_stats={"reserved_bytes.all.current": 3 * 1024**3},
+    )
+    comfy_xla.initialize()
+
+    # Fallback from get_memory_info -> memory_stats + hbm_bytes_per_device
+    used, total = comfy_xla.get_memory_info(bypass_cache=True)
+    assert (used, total) == (3 * 1024**3, 16 * 1024**3)
+
+    dev = FakeTPUDevice(0)
+    monkeypatch.setattr(model_management, "cpu_state", model_management.CPUState.XLA)
+    monkeypatch.setattr(model_management, "vram_state", model_management.VRAMState.NORMAL_VRAM)
+    monkeypatch.setattr(model_management, "FORCE_FP32", False)
+    monkeypatch.setattr(model_management, "ENABLE_PYTORCH_ATTENTION", True)
+    monkeypatch.setattr(model_management.args, "force_fp16", False)
+    monkeypatch.setattr(model_management.args, "force_non_blocking", False)
+    monkeypatch.setattr(model_management.args, "fp16_text_enc", False)
+    monkeypatch.setattr(model_management.args, "bf16_text_enc", False)
+    monkeypatch.setattr(model_management.args, "fp32_text_enc", False)
+    monkeypatch.setattr(model_management.args, "fp8_e4m3fn_text_enc", False)
+    monkeypatch.setattr(model_management.args, "fp8_e5m2_text_enc", False)
+
+    assert model_management.is_device_tpu(dev) is True
+    assert model_management.is_device_xla(dev) is False
+    assert model_management.get_torch_device() == FakeTPUDevice(0)
+    assert model_management.get_all_torch_devices() == [FakeTPUDevice(0)]
+    assert "TorchTPU" in model_management.get_torch_device_name(dev)
+
+    total_m, torch_total_m = model_management.get_total_memory(dev, torch_total_too=True)
+    free_m, torch_free_m = model_management.get_free_memory(dev, torch_free_too=True)
+    assert (total_m, torch_total_m) == (16 * 1024**3, 3 * 1024**3)
+    assert (free_m, torch_free_m) == (13 * 1024**3, 0)
+
+    assert model_management.should_use_fp16(dev) is False
+    assert model_management.should_use_bf16(dev) is True
+    assert model_management.supports_fp64(dev) is False
+    assert model_management.supports_int8_compute(dev) is False
+    assert model_management.text_encoder_dtype(dev) == torch.bfloat16
+    assert model_management.device_supports_non_blocking(dev) is False
+
+    # set_torch_device safely handles single-process TorchTPU without raising ValueError
+    model_management.set_torch_device(FakeTPUDevice(0))
+    model_management.set_torch_device(FakeTPUDevice(2))
+    assert calls["set_device_index"] == [2]
+
+    # cast_to uses weight.to(...) directly for TPU devices
+    fake_weight = Mock()
+    fake_weight.device = torch.device("cpu")
+    expected_result = object()
+    fake_weight.to.return_value = expected_result
+    assert model_management.cast_to(fake_weight, dtype=torch.bfloat16, device=dev) is expected_result
+    fake_weight.to.assert_called_once_with(device=dev, dtype=torch.bfloat16, non_blocking=False, copy=False)
+
+    assert "TorchTPU" in model_management.debug_memory_summary()
+
+    # Latent2RGBPreviewer moves TPU tensors to CPU before linear RGB projection
+    previewer = latent_preview.Latent2RGBPreviewer([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0], [0.0, 0.0, 0.0]])
+    moved_calls = []
+
+    class FakeTPULatent:
+        ndim = 4
+        device = dev
+        dtype = torch.bfloat16
+
+        def __getitem__(self, idx):
+            return self
+
+        def to(self, **kwargs):
+            moved_calls.append(kwargs)
+            return torch.zeros(4, 4, 4, dtype=torch.float32)
+
+    img = previewer.decode_latent_to_preview(FakeTPULatent())
+    assert moved_calls == [{"device": "cpu", "dtype": torch.float32}]
+    assert img.size == (4, 4)
+
+
+def test_default_noise_sampler_cpu_generator_fallback(monkeypatch):
+    from comfy.k_diffusion import sampling as k_sampling
+
+    orig_gen = torch.Generator
+
+    def fake_generator(device="cpu"):
+        if str(device) != "cpu":
+            raise RuntimeError(f"Device type {device} is not supported for torch.Generator")
+        return orig_gen(device="cpu")
+
+    monkeypatch.setattr(torch, "Generator", fake_generator)
+    x = torch.zeros(1, 4, 4, 4)
+
+    class FakeNonCPUTensor:
+        device = FakeTPUDevice(0)
+        dtype = torch.float32
+        layout = torch.strided
+
+        def size(self):
+            return x.size()
+
+    orig_to = torch.Tensor.to
+    monkeypatch.setattr(
+        torch.Tensor,
+        "to",
+        lambda self, *a, **kw: orig_to(self, device="cpu") if kw.get("device") == FakeTPUDevice(0) else orig_to(self, *a, **kw),
+    )
+
+    sampler = k_sampling.default_noise_sampler(FakeNonCPUTensor(), seed=123)
+    out = sampler(1.0, 0.5)
+    assert out.shape == (1, 4, 4, 4)
+
+
+def test_colab_notebook_valid_and_torchtpu_launch_cmd(monkeypatch, tmp_path):
+    import ast
+    import importlib.util
+    import json
+    from pathlib import Path
+
+    nb_path = Path(__file__).resolve().parents[2] / "notebooks" / "comfyui_xla_colab.ipynb"
+    nb = json.loads(nb_path.read_text(encoding="utf-8"))
+    code_cells = ["".join(c["source"]) for c in nb["cells"] if c["cell_type"] == "code"]
+    assert len(code_cells) == 6
+    for src in code_cells:
+        ast.parse(src)
+
+    # Load Cell 5 helper functions cleanly via importlib (no exec) under a mocked TorchTPU-only Colab environment
+    cell5_src = code_cells[4]
+    prefix = cell5_src.split("comfy_cmd, comfy_env = build_comfy_cmd_and_env()")[0]
+    mod_file = tmp_path / "cell5_helper.py"
+    mod_file.write_text(
+        f"HW_TYPE = 'TPU'\nGPU_COUNT = 0\nPERSIST_ROOT = {str(tmp_path)!r}\n" + prefix,
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(
+        importlib.util,
+        "find_spec",
+        lambda name: object() if name == "torch_tpu" else None,
+    )
+    spec = importlib.util.spec_from_file_location("colab_cell5_helper", mod_file)
+    cell5_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(cell5_mod)
+    cell5_mod.TPU_EAGER_MODE = "defer_and_fuse"
+    cell5_mod.XLA_COMPILE_MODEL = True
+    cmd, env = cell5_mod.build_comfy_cmd_and_env()
+    assert "--tpu" in cmd
+    assert "--xla-spmd" not in cmd
+    assert "--tpu-eager-mode" in cmd and "defer_and_fuse" in cmd
+    assert "--xla-compile-model" in cmd
+    assert "--xla-cache-dir" in cmd
+    assert env["TORCH_TPU_TIER3_COMPILATION_CACHE_ROOT"] == str(tmp_path / "xla_cache")
+    assert env["TORCH_TPU_DEFER_AND_FUSE"] == "1"
+
+    # Cell 2 must detect preinstalled torch_tpu and skip torch/torchvision/torchaudio from requirements.txt
+    cell2_src = code_cells[1]
+    assert 'find_spec("torch_tpu")' in cell2_src
+    assert 'skip_pkgs.add("torchvision")' in cell2_src
+    assert "torch_xla[tpu]" in cell2_src  # kept only for legacy PyTorch <= 2.9 fallback
+
+
+

@@ -1364,7 +1364,9 @@ class CFGGuider:
                 for multigpu_patcher in multigpu_patchers:
                     multigpu_patcher.pre_run()
                 sample_callback = callback
-                is_xla_run = comfy.model_management.xla_mode() and comfy.model_management.is_device_xla(device)
+                is_xla_run = comfy.model_management.xla_mode() and (
+                    comfy.model_management.is_device_xla(device) or comfy.model_management.is_device_tpu(device)
+                )
                 if is_xla_run:
                     comfy.xla.prepare_model_for_sampling(self.model_patcher)
                     for multigpu_patcher in multigpu_patchers:

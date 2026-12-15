@@ -152,6 +152,32 @@ if (args.xla or args.xla_spmd) and not args.cpu:
         cache_dir=args.xla_cache_dir,
         spmd_memory_fraction=args.xla_spmd_memory_fraction,
         memory_limit_gb=args.xla_memory_limit,
+        backend=args.xla_backend,
+        tpu_eager_mode=args.tpu_eager_mode,
+    )
+    cpu_state = CPUState.XLA
+elif (
+    not args.cpu
+    and cpu_state == CPUState.GPU
+    and not torch.cuda.is_available()
+    and not xpu_available
+    and not npu_available
+    and not mlu_available
+    and not ixuca_available
+    and args.xla_backend != "torch_xla"
+    and comfy.xla.is_torchtpu_available()
+):
+    comfy.xla.initialize(
+        spmd=False,
+        spmd_mode=args.xla_spmd_mode,
+        eager=args.xla_eager,
+        eager_compile=args.xla_eager_compile,
+        compile_model=args.xla_compile_model,
+        cache_dir=args.xla_cache_dir,
+        spmd_memory_fraction=args.xla_spmd_memory_fraction,
+        memory_limit_gb=args.xla_memory_limit,
+        backend="torch_tpu",
+        tpu_eager_mode=args.tpu_eager_mode,
     )
     cpu_state = CPUState.XLA
 
@@ -320,7 +346,7 @@ def get_total_memory(dev=None, torch_total_too=False):
     if hasattr(dev, 'type') and (dev.type == 'cpu' or dev.type == 'mps'):
         mem_total = comfy.system_memory.virtual_memory_total()
         mem_total_torch = mem_total
-    elif hasattr(dev, 'type') and dev.type == 'xla':
+    elif hasattr(dev, 'type') and dev.type in ('xla', 'tpu'):
         mem_total_torch, mem_total = comfy.xla.get_memory_info(dev)
     else:
         if is_intel_xpu():
@@ -634,7 +660,7 @@ def get_torch_device_name(device):
             return "{} {} : {}".format(device, torch.cuda.get_device_name(device), allocator_backend)
         elif device.type == "xpu":
             return "{} {}".format(device, torch.xpu.get_device_name(device))
-        elif device.type == "xla":
+        elif device.type in ("xla", "tpu"):
             return comfy.xla.get_device_name(device)
         else:
             return "{}".format(device.type)
@@ -1059,9 +1085,9 @@ def load_models_gpu(models, memory_required=0, force_patch_weights=False, minimu
             if lowvram_model_memory == 0:
                 lowvram_model_memory = 0.1
 
-            # On XLA, layer-by-layer CPU<->XLA weight offloading fragments HLO graphs and causes
-            # severe recompilation stalls. Keep models fully resident whenever they fit.
-            if is_device_xla(torch_dev) and vram_set_state == VRAMState.NORMAL_VRAM:
+            # On TPU/XLA, layer-by-layer CPU<->device weight offloading fragments compiled graphs and causes
+            # severe recompilation/PCIe stalls. Keep models fully resident whenever they fit.
+            if (is_device_xla(torch_dev) or is_device_tpu(torch_dev)) and vram_set_state == VRAMState.NORMAL_VRAM:
                 if loaded_model.model_memory_required(torch_dev) <= lowvram_model_memory:
                     lowvram_model_memory = 0
 
@@ -1306,7 +1332,7 @@ def text_encoder_dtype(device=None):
     if is_device_cpu(device):
         return torch.float16
 
-    if (device is not None and is_device_xla(device)) or (device is None and xla_mode()):
+    if (device is not None and (is_device_xla(device) or is_device_tpu(device))) or (device is None and xla_mode()):
         return torch.bfloat16
 
     return torch.float16
@@ -1399,7 +1425,7 @@ def device_supports_non_blocking(device):
         return True
     if is_device_mps(device):
         return False #pytorch bug? mps doesn't support non blocking
-    if is_device_xla(device):
+    if is_device_xla(device) or is_device_tpu(device):
         return False
     if is_intel_xpu(): #xpu does support non blocking but it is slower on iGPUs for some reason so disable by default until situation changes
         return False
@@ -1698,7 +1724,9 @@ def cast_to(weight, dtype=None, device=None, non_blocking=False, copy=False, str
         return weight.to(dtype=dtype, copy=copy)
 
 
-    if stream is None and r is None and (is_device_xla(device) or is_device_xla(weight.device)):
+    if stream is None and r is None and (
+        is_device_xla(device) or is_device_tpu(device) or is_device_xla(weight.device) or is_device_tpu(weight.device)
+    ):
         return weight.to(device=device, dtype=dtype, non_blocking=non_blocking, copy=copy)
 
     if stream is not None:
@@ -1986,10 +2014,10 @@ def get_free_memory(dev=None, torch_free_too=False):
     if hasattr(dev, 'type') and (dev.type == 'cpu' or dev.type == 'mps'):
         mem_free_total = comfy.system_memory.virtual_memory_available()
         mem_free_torch = mem_free_total
-    elif is_device_xla(dev):
+    elif is_device_xla(dev) or is_device_tpu(dev):
         mem_reserved, mem_total = comfy.xla.get_memory_info(dev)
         mem_free_total = max(0, mem_total - mem_reserved)
-        # XLA does not maintain a separate PyTorch CUDA caching allocator free pool;
+        # TPU/XLA does not maintain a separate PyTorch CUDA caching allocator free pool;
         # reporting 0 prevents free_memory() from triggering redundant soft_empty_cache() stalls.
         mem_free_torch = 0
     else:
@@ -2063,12 +2091,17 @@ def is_device_npu(device):
 def is_device_xla(device):
     return is_device_type(device, 'xla')
 
+def is_device_tpu(device):
+    return is_device_type(device, 'tpu')
+
 def set_torch_device(device):
-    """Set the current device for the given torch device. Supports CUDA and XPU."""
+    """Set the current device for the given torch device. Supports CUDA, XPU, and TPU."""
     if is_device_cuda(device):
         torch.cuda.set_device(device)
     elif is_device_xpu(device):
         torch.xpu.set_device(device)
+    elif is_device_tpu(device):
+        comfy.xla.set_device(device)
 
 def should_use_fp16(device=None, model_params=0, prioritize_performance=True, manual_cast=False):
     if device is not None:
@@ -2087,7 +2120,7 @@ def should_use_fp16(device=None, model_params=0, prioritize_performance=True, ma
     if cpu_mode():
         return False
 
-    if (device is not None and is_device_xla(device)) or xla_mode():
+    if (device is not None and (is_device_xla(device) or is_device_tpu(device))) or xla_mode():
         return False
 
     if is_intel_xpu():
@@ -2153,7 +2186,7 @@ def should_use_bf16(device=None, model_params=0, prioritize_performance=True, ma
     if cpu_mode():
         return False
 
-    if (device is not None and is_device_xla(device)) or xla_mode():
+    if (device is not None and (is_device_xla(device) or is_device_tpu(device))) or xla_mode():
         return True
 
     if is_intel_xpu():
@@ -2250,7 +2283,7 @@ def supports_fp64(device=None):
     if (device is not None and is_device_mps(device)) or mps_mode():
         return False
 
-    if (device is not None and is_device_xla(device)) or xla_mode():
+    if (device is not None and (is_device_xla(device) or is_device_tpu(device))) or xla_mode():
         return False
 
     if is_intel_xpu():
@@ -2277,7 +2310,7 @@ def supports_int8_compute(device=None):
     if (device is not None and is_device_mps(device)) or mps_mode():
         return False
 
-    if (device is not None and is_device_xla(device)) or xla_mode():
+    if (device is not None and (is_device_xla(device) or is_device_tpu(device))) or xla_mode():
         return False
 
     if is_intel_xpu():

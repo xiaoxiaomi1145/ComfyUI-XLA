@@ -115,6 +115,26 @@ if __name__ == "__main__":
     if "rocm" in cuda_malloc.get_torch_version_noimport():
         os.environ['OCL_SET_SVM_SIZE'] = '4194304'  # 4TB. Much larger than the ROCM 64GB/256GB defaults for Aimdos liberal VA use
 
+    if not args.cpu and args.xla_backend != "torch_xla" and (
+        args.xla
+        or args.xla_spmd
+        or importlib.util.find_spec("torch_tpu") is not None
+    ):
+        tpu_cache_dir = args.xla_cache_dir if args.xla_cache_dir is not None else os.environ.get("XLA_CACHE_DIR")
+        if tpu_cache_dir is not None:
+            stripped_cache = tpu_cache_dir.strip()
+            if stripped_cache and stripped_cache.lower() not in ("none", "false", "0", "off"):
+                resolved_tpu_cache = os.path.abspath(os.path.expanduser(stripped_cache))
+                try:
+                    os.makedirs(resolved_tpu_cache, exist_ok=True)
+                except OSError:
+                    pass
+                os.environ.setdefault("TORCH_TPU_TIER3_COMPILATION_CACHE_ROOT", resolved_tpu_cache)
+        if args.tpu_eager_mode == "defer_and_fuse":
+            os.environ.setdefault("TORCH_TPU_DEFER_AND_FUSE", "1")
+        elif args.tpu_eager_mode == "debug":
+            os.environ.setdefault("TORCH_TPU_LAUNCH_BLOCKING", "1")
+
 
 def handle_comfyui_manager_unavailable():
     manager_req_path = os.path.join(os.path.dirname(os.path.abspath(folder_paths.__file__)), "manager_requirements.txt")

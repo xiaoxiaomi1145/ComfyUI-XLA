@@ -75,8 +75,8 @@ class Latent2RGBPreviewer(LatentPreviewer):
         else:
             x0 = x0[0]
 
-        # Keep lightweight preview math off the XLA HLO graph to prevent extra compilations.
-        if comfy.model_management.is_device_xla(x0.device):
+        # Keep lightweight preview math off the TPU/XLA graph to prevent extra compilations.
+        if comfy.model_management.is_device_xla(x0.device) or comfy.model_management.is_device_tpu(x0.device):
             x0 = x0.to(device="cpu", dtype=torch.float32)
 
         self.latent_rgb_factors = self.latent_rgb_factors.to(dtype=x0.dtype, device=x0.device)
