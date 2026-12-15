@@ -1049,5 +1049,11 @@ def test_colab_notebook_valid_and_torchtpu_launch_cmd(monkeypatch, tmp_path):
     assert 'skip_pkgs.add("torchvision")' in cell2_src
     assert "torch_xla[tpu]" in cell2_src  # kept only for legacy PyTorch <= 2.9 fallback
 
+    # Cell 5 must download cloudflared via aria2c multi-threaded downloader with Drive caching
+    assert "ensure_cloudflared" in cell5_src
+    assert '"aria2c"' in cell5_src
+    assert '"-x", "16"' in cell5_src
+
+
 
 
