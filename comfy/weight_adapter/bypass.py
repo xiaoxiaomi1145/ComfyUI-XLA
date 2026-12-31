@@ -182,10 +182,13 @@ class BypassForwardHook:
             )
             return  # Already injected
 
-        # Move adapter weights to compute device (GPU)
-        # Use get_torch_device() instead of module.weight.device because
-        # with offloading, module weights may be on CPU while compute happens on GPU
-        device = comfy.model_management.get_torch_device()
+        # Prefer the module weight's accelerator device when already resident (critical for
+        # multi-GPU clones on cuda:1+); fall back to get_torch_device() when offloaded to CPU/meta.
+        weight = getattr(self.module, "weight", None)
+        if weight is not None and weight.device.type not in ("cpu", "meta"):
+            device = weight.device
+        else:
+            device = comfy.model_management.get_torch_device()
 
         # Get dtype from module weight if available
         dtype = None

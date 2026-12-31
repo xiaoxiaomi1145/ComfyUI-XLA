@@ -361,6 +361,13 @@ def auto_attach_parallel_devices(model: ModelPatcher, max_devices: int | None) -
     if target_count <= 1:
         return model
 
+    if model.cached_patcher_init is None:
+        logging.warning(
+            "Skipping --parallel-devices for %s: loader did not register cached_patcher_init.",
+            model.model.__class__.__name__,
+        )
+        return model
+
     logging.info("Auto-enabling single-image parallel execution across %d devices.", target_count)
     return create_multigpu_deepclones(model, target_count, reuse_loaded=True)
 

@@ -679,7 +679,8 @@ def test_single_image_spatial_parallel_tiles_and_multigpu_execution(monkeypatch)
     # Step 0 / 10 (progress=0.0 < 0.2): runs full-frame CFG-parallel to lock global composition
     executed_devices.clear()
     model_options["parallel_spatial_start_percent"] = 0.2
-    model_options["_parallel_step_state"] = [0, 10]
+    step_state = comfy_samplers._ParallelStepState(10)
+    model_options["_parallel_step_state"] = step_state
     outputs_warmup = comfy_samplers._calc_cond_batch_multigpu(
         m0, [[cond_pos], [cond_neg]], x_in, timestep, model_options
     )
@@ -690,7 +691,7 @@ def test_single_image_spatial_parallel_tiles_and_multigpu_execution(monkeypatch)
 
     # Step 2 / 10 (progress=0.2 >= 0.2): switches to Left/Right half-split with [pos, neg] batched per GPU!
     executed_devices.clear()
-    model_options["_parallel_step_state"] = [2, 10]
+    step_state.step = 2
     outputs_split = comfy_samplers._calc_cond_batch_multigpu(
         m0, [[cond_pos], [cond_neg]], x_in, timestep, model_options
     )
@@ -698,6 +699,31 @@ def test_single_image_spatial_parallel_tiles_and_multigpu_execution(monkeypatch)
     assert all(shape == (2, 4, 64, 40) for _, shape in executed_devices)
     assert torch.allclose(outputs_split[0], x_in * 2.0 + 1.0, atol=1e-5)
     assert torch.allclose(outputs_split[1], x_in * 2.0 + 1.0, atol=1e-5)
+
+    # Auto mode splits 48x48 (768x768 16x-VAE) latents when CFG=1 leaves GPU 1 idle
+    executed_devices.clear()
+    model_options["parallel_mode"] = "auto"
+    x_small = torch.randn(1, 4, 48, 48)
+    outputs_auto = comfy_samplers._calc_cond_batch_multigpu(
+        m0, [[cond_entry]], x_small, timestep, model_options
+    )
+    assert {tag for tag, _ in executed_devices} == {"dev0", "dev1"}
+    assert all(shape == (1, 4, 48, 32) for _, shape in executed_devices)
+    assert torch.allclose(outputs_auto[0], x_small * 2.0 + 1.0, atol=1e-5)
+
+    # Reference-latent conditioning (I2I / editing) skips spatial split so RoPE centering stays aligned
+    import comfy.conds as comfy_conds
+    executed_devices.clear()
+    model_options["parallel_mode"] = "spatial"
+    cond_i2i = {
+        "model_conds": {"ref_latents": comfy_conds.CONDList([torch.randn(1, 4, 64, 64)])},
+        "uuid": "i2i",
+    }
+    outputs_i2i = comfy_samplers._calc_cond_batch_multigpu(
+        m0, [[cond_i2i]], x_in, timestep, model_options
+    )
+    assert executed_devices == [("dev0", (1, 4, 64, 64))]
+    assert torch.allclose(outputs_i2i[0], x_in * 2.0 + 1.0, atol=1e-5)
 
 
 class FakeTPUDevice:
@@ -1056,6 +1082,212 @@ def test_colab_notebook_valid_and_torchtpu_launch_cmd(monkeypatch, tmp_path):
     assert '"-x", "16"' in cell5_src
     assert 'CF_PROTOCOL = "http2"' in cell5_src
     assert "get_colab_proxy_url" in cell5_src
+
+
+def test_cfg_guider_multigpu_spatial_e2e_step_progression(monkeypatch):
+    """End-to-end CFGGuider.sample -> outer_sample -> inner_sample -> KSAMPLER -> _calc_cond_batch_multigpu.
+
+    Verifies that create_model_options_clone in inner_sample does NOT detach step tracking,
+    that multigpu_options from auto_attach_parallel_devices survives into model_options,
+    and that device 1 actually receives spatial tiles on steps >= spatial_start_percent.
+    """
+    import contextlib
+    import comfy.model_sampling as model_sampling
+    import comfy.samplers as comfy_samplers
+
+    dev0 = torch.device("cpu")
+
+    class FakeSecondDevice:
+        type = "cpu"
+        index = 1
+
+        def __str__(self):
+            return "fake:1"
+
+    dev1 = FakeSecondDevice()
+    calls = []
+    context_devices = []
+
+    class _FlowSampling(model_sampling.ModelSamplingDiscreteFlow, model_sampling.CONST):
+        pass
+
+    class FakeBaseModel:
+        def __init__(self, tag):
+            self.tag = tag
+            self.model_sampling = _FlowSampling()
+            self.current_patcher = None
+            self.latent_shapes = None
+
+        def memory_required(self, input_shape, cond_shapes=None):
+            return 1024
+
+        def extra_conds(self, **kwargs):
+            return {}
+
+        def extra_conds_shapes(self, **kwargs):
+            return {}
+
+        def process_latent_in(self, latent):
+            return latent
+
+        def process_latent_out(self, latent):
+            return latent
+
+        def get_writable_model(self, conds, noise_shape, model_options, device):
+            return None
+
+        def apply_model(self, input_x, timestep, **c):
+            calls.append((self.tag, tuple(input_x.shape)))
+            return input_x * 0.5
+
+    class FakePatcher:
+        def __init__(self, model, load_device, is_multigpu_base_clone=False):
+            self.model = model
+            self.model.current_patcher = self
+            self.load_device = load_device
+            self.offload_device = torch.device("cpu")
+            self.is_multigpu_base_clone = is_multigpu_base_clone
+            self.model_options = {"transformer_options": {}}
+            self.wrappers = {}
+            self.callbacks = {}
+            self.hook_patches = {}
+            self.hook_mode = comfy_samplers.comfy.hooks.EnumHookMode.MinVram
+            self._additional_models = {}
+
+        def model_dtype(self):
+            return torch.float32
+
+        def is_dynamic(self):
+            return False
+
+        def get_additional_models_with_key(self, key):
+            return list(self._additional_models.get(key, []))
+
+        def register_all_hook_patches(self, *args, **kwargs):
+            pass
+
+        def prepare_state(self, timestep, model_options):
+            pass
+
+        def apply_hooks(self, hooks=None):
+            return {}
+
+        def pre_run(self):
+            pass
+
+        def cleanup(self):
+            pass
+
+        def restore_hook_patches(self):
+            pass
+
+    m0 = FakeBaseModel("dev0")
+    m1 = FakeBaseModel("dev1")
+    p0 = FakePatcher(m0, dev0, is_multigpu_base_clone=False)
+    p1 = FakePatcher(m1, dev1, is_multigpu_base_clone=True)
+    p0_attached = FakePatcher(m0, dev0, is_multigpu_base_clone=False)
+    p0_attached._additional_models["multigpu"] = [p1]
+    p0_attached.model_options["multigpu_options"] = {
+        dev0: {"relative_speed": 1.0},
+        dev1: {"relative_speed": 1.0},
+    }
+
+    orig_to = torch.Tensor.to
+
+    def fake_to(self, *args, **kwargs):
+        if args and args[0] is dev1:
+            return orig_to(self, torch.device("cpu"), *args[1:], **kwargs)
+        if kwargs.get("device") is dev1:
+            kwargs = dict(kwargs, device=torch.device("cpu"))
+        return orig_to(self, *args, **kwargs)
+
+    @contextlib.contextmanager
+    def record_device_ctx(dev):
+        context_devices.append(dev)
+        yield
+
+    seen_multigpu_options = []
+
+    def fake_prepare_sampling(mp, shape, conds, opts):
+        seen_multigpu_options.append("multigpu_options" in opts)
+        return mp.model, conds, [p1]
+
+    monkeypatch.setattr(torch.Tensor, "to", fake_to)
+    monkeypatch.setattr(model_management, "cuda_device_context", record_device_ctx)
+    monkeypatch.setattr(model_management, "get_free_memory", lambda d=None: 16 * 1024**3)
+    monkeypatch.setattr(model_management.args, "parallel_devices", 2)
+    monkeypatch.setattr(model_management.args, "parallel_mode", "spatial")
+    monkeypatch.setattr(model_management.args, "parallel_spatial_overlap", 8)
+    monkeypatch.setattr(model_management.args, "parallel_spatial_start_percent", 0.2)
+    monkeypatch.setattr(comfy_multigpu, "auto_attach_parallel_devices", lambda mp, n: p0_attached)
+    monkeypatch.setattr(comfy_samplers.comfy.sampler_helpers, "prepare_sampling", fake_prepare_sampling)
+    monkeypatch.setattr(comfy_samplers.comfy.sampler_helpers, "cleanup_models", lambda conds, loaded: None)
+
+    guider = comfy_samplers.CFGGuider(p0)
+    guider.set_conds([[torch.zeros(1, 1), {}]], [[torch.zeros(1, 1), {}]])
+    guider.set_cfg(1.0)
+
+    noise = torch.randn(1, 4, 64, 64)
+    latent = torch.zeros(1, 4, 64, 64)
+    sigmas = torch.tensor([1.0, 0.75, 0.5, 0.25, 0.0], dtype=torch.float32)
+    sampler = comfy_samplers.ksampler("euler")
+
+    out = guider.sample(noise, latent, sampler, sigmas, disable_pbar=True, seed=42)
+    assert out.shape == (1, 4, 64, 64)
+    # multigpu_options attached during sample() was propagated into guider.model_options
+    assert seen_multigpu_options == [True]
+    # pre_run and cleanup for dev1 both ran inside cuda_device_context(dev1)
+    assert dev1 in context_devices
+
+    # 4 steps total with spatial_start_percent=0.2:
+    # - Step 0 (0/4 = 0.0 < 0.2): full-frame warmup on dev0 only
+    # - Steps 1, 2, 3 (0.25, 0.50, 0.75 >= 0.2): split into 2 tiles across dev0 + dev1!
+    full_calls = [(tag, shape) for tag, shape in calls if shape == (1, 4, 64, 64)]
+    tile_calls = [(tag, shape) for tag, shape in calls if shape == (1, 4, 64, 40)]
+    assert full_calls == [("dev0", (1, 4, 64, 64))]
+    assert len(tile_calls) == 6
+    assert sum(1 for tag, _ in tile_calls if tag == "dev0") == 3
+    assert sum(1 for tag, _ in tile_calls if tag == "dev1") == 3
+
+
+def test_bypass_hook_device_and_auto_attach_without_cached_init(monkeypatch):
+    from comfy.weight_adapter.bypass import BypassForwardHook
+
+    class FakeDevice:
+        def __init__(self, dev_type, index):
+            self.type = dev_type
+            self.index = index
+
+    fake_gpu1 = FakeDevice("cuda", 1)
+    fake_gpu0 = FakeDevice("cuda", 0)
+    moved_to = []
+
+    fake_module = types.SimpleNamespace(
+        weight=types.SimpleNamespace(device=fake_gpu1, dtype=torch.float16),
+        forward=lambda x: x,
+    )
+    hook = BypassForwardHook(fake_module, adapter=types.SimpleNamespace())
+    monkeypatch.setattr(model_management, "get_torch_device", lambda: fake_gpu0)
+    monkeypatch.setattr(hook, "_move_adapter_weights_to_device", lambda dev, dtype=None: moved_to.append((dev, dtype)))
+
+    hook.inject()
+    # Resident weight on cuda:1 must NOT fall back to cuda:0
+    assert moved_to == [(fake_gpu1, torch.float16)]
+
+    # auto_attach_parallel_devices warns and returns model when cached_patcher_init is missing
+    fake_model = types.SimpleNamespace(
+        cached_patcher_init=None,
+        model=types.SimpleNamespace(__class__=type("CustomGGUF", (), {})),
+        get_additional_models_with_key=lambda k: [],
+    )
+    monkeypatch.setattr(model_management, "xla_mode", lambda: False)
+    monkeypatch.setattr(
+        model_management,
+        "get_all_torch_devices",
+        lambda exclude_current=False: [torch.device("cpu"), fake_gpu1],
+    )
+    assert comfy_multigpu.auto_attach_parallel_devices(fake_model, 2) is fake_model
+
 
 
 

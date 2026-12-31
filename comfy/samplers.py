@@ -27,6 +27,21 @@ import scipy.stats
 import numpy
 
 
+_SPATIAL_UNSAFE_COND_KEYS = frozenset(
+    ("ref_latents", "reference_latent", "reference_latents", "ref_images", "ref_latent")
+)
+
+
+class _ParallelStepState:
+    """Mutable step progress shared across outer_sample and cloned inner_sample model_options."""
+    __slots__ = ("step", "total_steps", "logged_mode")
+
+    def __init__(self, total_steps: int):
+        self.step = 0
+        self.total_steps = max(1, int(total_steps))
+        self.logged_mode = None
+
+
 def add_area_dims(area, num_dims):
     while (len(area) // 2) < num_dims:
         area = [2147483648] + area[:len(area) // 2] + [0] + area[len(area) // 2:]
@@ -425,7 +440,9 @@ def _calc_cond_batch_multigpu(model: BaseModel, conds: list[list[dict]], x_in: t
         "parallel_spatial_start_percent", comfy.model_management.args.parallel_spatial_start_percent
     )
     step_state = model_options.get("_parallel_step_state")
-    step_progress = 1.0 if not step_state else (step_state[0] / max(1, step_state[1]))
+    step_progress = 1.0 if step_state is None else (step_state.step / max(1, step_state.total_steps))
+    spatial_tiles = None
+    split_axis = None
 
     if (
         len(devices) >= 2
@@ -444,12 +461,15 @@ def _calc_cond_batch_multigpu(model: BaseModel, conds: list[list[dict]], x_in: t
         h_len, w_len = x_in.shape[2], x_in.shape[3]
         split_axis = 3 if w_len >= h_len else 2
         axis_len = w_len if split_axis == 3 else h_len
-        min_len = max(16, tiles_per_cond * 8) if parallel_mode == "spatial" else max(64, tiles_per_cond * 16)
+        min_len = max(16, tiles_per_cond * 8)
         can_spatial_split = (
             tiles_per_cond >= 2
             and axis_len >= min_len
             and all(
-                p.area is None and p.control is None and p.patches is None
+                p.area is None
+                and p.control is None
+                and p.patches is None
+                and _SPATIAL_UNSAFE_COND_KEYS.isdisjoint(p.conditioning)
                 for to_run in hooked_to_run.values()
                 for p, _ in to_run
             )
@@ -457,6 +477,7 @@ def _calc_cond_batch_multigpu(model: BaseModel, conds: list[list[dict]], x_in: t
         if can_spatial_split:
             tiles = comfy.multigpu.compute_spatial_tiles(axis_len, tiles_per_cond, overlap=spatial_overlap, align=8)
             if len(tiles) >= 2:
+                spatial_tiles = tiles
                 blend_weights = comfy.multigpu.build_tile_blend_weights(
                     tiles, axis=split_axis, ndim=4, device=x_in.device, dtype=x_in.dtype
                 )
@@ -534,6 +555,38 @@ def _calc_cond_batch_multigpu(model: BaseModel, conds: list[list[dict]], x_in: t
 
             if device_load[current_device] >= conds_per_device:
                 index_device += 1
+
+    if step_state is not None:
+        active_devices = [str(d) for d in device_batched_hooked_to_run]
+        if spatial_tiles is not None:
+            mode_key = ("spatial", tuple(active_devices), split_axis, tuple(spatial_tiles))
+            if step_state.logged_mode != mode_key:
+                step_state.logged_mode = mode_key
+                logging.info(
+                    "MultiGPU parallel: mode=spatial devices=%s axis=%s tiles=%s (step %d/%d)",
+                    active_devices,
+                    "W" if split_axis == 3 else "H",
+                    spatial_tiles,
+                    step_state.step,
+                    step_state.total_steps,
+                )
+        else:
+            if len(active_devices) >= 2:
+                mode_name = "cfg"
+            elif parallel_mode in ("auto", "spatial") and step_progress < spatial_start_percent:
+                mode_name = "warmup"
+            else:
+                mode_name = "single"
+            mode_key = (mode_name, tuple(active_devices))
+            if step_state.logged_mode != mode_key:
+                step_state.logged_mode = mode_key
+                logging.info(
+                    "MultiGPU parallel: mode=%s devices=%s (step %d/%d)",
+                    mode_name,
+                    active_devices,
+                    step_state.step,
+                    step_state.total_steps,
+                )
 
     class thread_result(NamedTuple):
         output: Any
@@ -1340,7 +1393,7 @@ class CFGGuider:
             all_devices = [device] + extra_devices
             self.model_options["multigpu_thread_pool"] = comfy.multigpu.MultiGPUThreadPool(all_devices)
             total_steps = max(1, (sigmas.shape[-1] - 1) if hasattr(sigmas, "shape") and len(sigmas.shape) > 0 else 1)
-            step_state = [0, int(total_steps)]
+            step_state = _ParallelStepState(total_steps)
             self.model_options["_parallel_step_state"] = step_state
 
         with comfy.model_management.cuda_device_context(device):
@@ -1362,7 +1415,8 @@ class CFGGuider:
 
                 self.model_patcher.pre_run()
                 for multigpu_patcher in multigpu_patchers:
-                    multigpu_patcher.pre_run()
+                    with comfy.model_management.cuda_device_context(multigpu_patcher.load_device):
+                        multigpu_patcher.pre_run()
                 sample_callback = callback
                 is_xla_run = comfy.model_management.xla_mode() and (
                     comfy.model_management.is_device_xla(device) or comfy.model_management.is_device_tpu(device)
@@ -1382,9 +1436,9 @@ class CFGGuider:
                 if step_state is not None:
                     inner_callback = sample_callback
                     def sample_callback(step, x0, x, total_steps):
-                        step_state[0] = step + 1
+                        step_state.step = step + 1
                         if total_steps:
-                            step_state[1] = total_steps
+                            step_state.total_steps = total_steps
                         if inner_callback is not None:
                             return inner_callback(step, x0, x, total_steps)
                 output = self.inner_sample(noise, latent_image, device, sampler, sigmas, denoise_mask, sample_callback, disable_pbar, seed, latent_shapes=latent_shapes)
@@ -1398,7 +1452,8 @@ class CFGGuider:
                     thread_pool.shutdown()
                 self.model_patcher.cleanup()
                 for multigpu_patcher in multigpu_patchers:
-                    multigpu_patcher.cleanup()
+                    with comfy.model_management.cuda_device_context(multigpu_patcher.load_device):
+                        multigpu_patcher.cleanup()
 
         comfy.sampler_helpers.cleanup_models(self.conds, self.loaded_models)
         del self.inner_model
@@ -1462,6 +1517,8 @@ class CFGGuider:
                 )
                 orig_hook_mode = self.model_patcher.hook_mode
             self.model_options = comfy.model_patcher.create_model_options_clone(self.model_options)
+            if "multigpu_options" in self.model_patcher.model_options and "multigpu_options" not in self.model_options:
+                self.model_options["multigpu_options"] = self.model_patcher.model_options["multigpu_options"]
             # if one hook type (or just None), then don't bother caching weights for hooks (will never change after first step)
             if get_total_hook_groups_in_conds(self.conds) <= 1:
                 self.model_patcher.hook_mode = comfy.hooks.EnumHookMode.MinVram
