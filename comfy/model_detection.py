@@ -139,6 +139,10 @@ def detect_unet_config(state_dict, key_prefix, metadata=None):
             if key in state_dict_keys:
                 unet_config["image_attn_mode_{}".format(name)] = "proj"
                 unet_config["proj_in_channels_{}".format(name)] = proj_in_channels
+        if any('{}{}.ml_adapter.weight'.format(key_prefix, sub) in state_dict_keys for sub in ("img2shape", "shape2txt")):  # SDForcer
+            unet_config["ml_in_channels"] = 3088
+            unet_config["visibility_channels"] = 2
+            unet_config["texture_guide_channels"] = 34
         return unet_config
 
     if '{}transformer.rotary_pos_emb.inv_freq'.format(key_prefix) in state_dict_keys: #stable audio dit
@@ -1113,6 +1117,16 @@ def detect_unet_config(state_dict, key_prefix, metadata=None):
         dit_config["ff_dim"] = state_dict['{}visual_transformer_blocks.0.feed_forward.in_layer.weight'.format(key_prefix)].shape[0]
         dit_config["visual_embed_dim"] = state_dict['{}visual_embeddings.in_layer.weight'.format(key_prefix)].shape[1]
         dit_config["num_text_blocks"] = count_blocks(state_dict_keys, '{}text_transformer_blocks.'.format(key_prefix) + '{}.')
+        dit_config["num_visual_blocks"] = count_blocks(state_dict_keys, '{}visual_transformer_blocks.'.format(key_prefix) + '{}.')
+        return dit_config
+
+    kandinsky_imagesr_keys = ('visual_embeddings.in_layer.bias', 'visual_transformer_blocks.0.feed_forward.in_layer.weight', 'visual_transformer_blocks.0.visual_modulation_table')
+    if all('{}{}'.format(key_prefix, k) in state_dict_keys for k in kandinsky_imagesr_keys): # text-free Kandinsky 5 with baked modulation
+        dit_config = {}
+        dit_config["image_model"] = "kandinsky5"
+        dit_config["use_text"] = False
+        dit_config["model_dim"] = state_dict['{}visual_embeddings.in_layer.bias'.format(key_prefix)].shape[0]
+        dit_config["ff_dim"] = state_dict['{}visual_transformer_blocks.0.feed_forward.in_layer.weight'.format(key_prefix)].shape[0]
         dit_config["num_visual_blocks"] = count_blocks(state_dict_keys, '{}visual_transformer_blocks.'.format(key_prefix) + '{}.')
         return dit_config
 
